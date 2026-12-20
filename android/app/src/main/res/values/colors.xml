@@ -1,3 +1,15 @@
 <resources>
     <color name="dogreader_icon_background">#19202F</color>
+
+    <!-- Home screen widget (light mode, aligned with app_theme.dart) -->
+    <color name="widget_surface">#FEFDFC</color>
+    <color name="widget_surface_border">#E1DDE6</color>
+    <color name="widget_cover_bg">#EEE8F5</color>
+    <color name="widget_text_primary">#28262D</color>
+    <color name="widget_text_secondary">#66616F</color>
+    <color name="widget_accent">#655087</color>
+    <color name="widget_on_accent">#FFFFFF</color>
+    <color name="widget_button_bg">#F2EEF7</color>
+    <color name="widget_button_icon">#433159</color>
+    <color name="widget_progress_track">#E8E5EC</color>
 </resources>
