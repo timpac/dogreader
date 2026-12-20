@@ -17,6 +17,8 @@ import 'package:audio_service/audio_service.dart';
 
 import 'dogreader_audio_handler.dart';
 import 'book_progress.dart';
+import 'chapter_recording_path.dart';
+import 'home_widget.dart';
 import 'media_diagnostics.dart';
 import 'native_media_diagnostics.dart';
 import 'app_theme.dart';
@@ -49,6 +51,7 @@ import 'rss/rss_shelf.dart';
 void generationMain() => unawaited(runGenerationService());
 
 late final DogreaderAudioHandler audioHandler;
+HomeWidgetController? homeWidget;
 final narrationDelivery = NarrationDelivery(
   documentsDirectory: getApplicationDocumentsDirectory,
   beforeReplace: (book, index) => audioHandler.unloadChapter(book, index),
@@ -105,6 +108,7 @@ Future<void> main() async {
 
   audioHandler.observeLifecycle();
   await audioHandler.initializeAudioSession();
+  homeWidget = HomeWidgetController(handler: audioHandler)..start();
   unawaited(offlineNarration.initialize().catchError((Object _) {}));
   unawaited(NativeMediaDiagnostics.start(diagnostics));
 
@@ -212,6 +216,8 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
   late final ArticleLibrary articles;
   late final RssLibraryController rss;
   bool _showingArticleImports = false;
+  bool _libraryLoaded = false;
+  HomeWidgetLaunchRequest? _pendingWidgetLaunch;
   int selectedTab = 0;
   bool importing = false;
   final List<ImportedBook> books = [];
@@ -223,6 +229,62 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       if (recent != 0) return recent;
       return b.id.compareTo(a.id);
     });
+    _syncHomeWidgetLibrary();
+  }
+
+  void _syncHomeWidgetLibrary() {
+    final controller = homeWidget;
+    if (controller == null) return;
+    controller.updateLibrary([
+      for (final book in books) _toWidgetBookInfo(book),
+    ]);
+  }
+
+  HomeWidgetBookInfo _toWidgetBookInfo(ImportedBook book) {
+    final saved = progress.continuePosition(book.id);
+    final listening = progress.listeningChapter(book.id);
+    final chapterCount = book.chapters.length;
+    final defaultChapter = chapterCount == 0
+        ? 0
+        : (saved?['chapter'] ?? listening ?? 0).clamp(0, chapterCount - 1);
+    final audio = progress.audioSection(book.id, defaultChapter);
+    final durationMs = (audio['durationMs'] as num?)?.toInt() ?? 0;
+    final positionMs = (audio['positionMs'] as num?)?.toInt() ?? 0;
+    final hasAudio =
+        listening != null ||
+        durationMs > 0 ||
+        (audio['path'] is String && (audio['path'] as String).isNotEmpty);
+
+    var percent = -1;
+    var label = '';
+    if (durationMs > 0 && positionMs > 0) {
+      final clampedMs = positionMs.clamp(0, durationMs);
+      percent = ((clampedMs * 100) / durationMs).round().clamp(0, 100);
+      label =
+          '${formatWidgetDuration(Duration(milliseconds: clampedMs))} / ${formatWidgetDuration(Duration(milliseconds: durationMs))}';
+    } else if (chapterCount > 0) {
+      final fraction = progress.sectionFraction(
+        book.id,
+        defaultChapter,
+        book.chapters[defaultChapter].text.length,
+      );
+      if (fraction > 0) {
+        percent = (fraction * 100).round().clamp(0, 100);
+        label = '$percent%';
+      }
+    }
+
+    return HomeWidgetBookInfo(
+      id: book.id,
+      title: book.title,
+      author: book.author,
+      chapterTitles: [for (final chapter in book.chapters) chapter.title],
+      coverBytes: book.cover,
+      defaultChapterIndex: defaultChapter,
+      progressPercent: percent,
+      progressLabel: label,
+      hasAudio: hasAudio,
+    );
   }
 
   void _progressChanged() {
@@ -355,6 +417,7 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
     rss.load().catchError((Object _) {});
     loadLibrary();
     ArticleShare.listen(_receiveArticleShare).catchError((Object _) {});
+    homeWidget?.setLaunchListener(_receiveWidgetLaunch);
   }
 
   Future<ReaderChapter?> _resolveChapterForDelivery(
@@ -403,6 +466,11 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       unawaited(ArticleShare.takePending(_receiveArticleShare).catchError(
         (Object _) {},
       ));
+      unawaited(
+        (homeWidget?.takePendingLaunch() ?? Future<void>.value()).catchError(
+          (Object _) {},
+        ),
+      );
     }
   }
 
@@ -447,6 +515,148 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
     WidgetsBinding.instance.scheduleFrame();
   }
 
+  void _receiveWidgetLaunch(HomeWidgetLaunchRequest request) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_handleWidgetLaunch(request));
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  Future<bool> _hasChapterRecording(String bookId, int chapterIndex) async {
+    try {
+      final root = await getApplicationDocumentsDirectory();
+      final local = await chapterRecordingFile(root, bookId, chapterIndex);
+      if (await local.exists() && await local.length() >= 1000) {
+        return true;
+      }
+      final savedPath = progress.audioSection(bookId, chapterIndex)['path'];
+      if (savedPath is String &&
+          savedPath.isNotEmpty &&
+          !savedPath.endsWith('.part') &&
+          !savedPath.endsWith('.bak')) {
+        final stored = File(savedPath);
+        if (await stored.exists() && await stored.length() >= 1000) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<void> _handleWidgetLaunch(HomeWidgetLaunchRequest request) async {
+    if (!mounted) return;
+    if (!_libraryLoaded) {
+      _pendingWidgetLaunch = request;
+      return;
+    }
+    final targetBook = request.bookId.isNotEmpty
+        ? books.where((b) => b.id == request.bookId).firstOrNull ??
+              books.firstOrNull
+        : books.firstOrNull;
+    if (targetBook == null || targetBook.chapters.isEmpty) return;
+
+    final handler = homeWidget?.handler;
+    final loadedMedia = handler?.mediaItem.value;
+    final loadedParsed = loadedMedia != null
+        ? parseWidgetMediaId(loadedMedia.id)
+        : null;
+
+    if (request.action == 'play') {
+      if (handler != null &&
+          loadedParsed != null &&
+          loadedParsed.bookId == targetBook.id) {
+        unawaited(handler.play(origin: 'home widget'));
+        if (!Navigator.canPop(context)) {
+          final loadedChapter = loadedParsed.chapterIndex.clamp(
+            0,
+            targetBook.chapters.length - 1,
+          );
+          await Navigator.push(
+            context,
+            MaterialPageRoute<void>(
+              builder: (_) => ChapterNarrationScreen(
+                book: targetBook,
+                chapterIndex: loadedChapter,
+                onSave: (chapter, offset) =>
+                    saveProgress(targetBook.id, chapter, offset),
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      final fallbackChapter =
+          progress.listeningChapter(targetBook.id) ??
+          progress.continuePosition(targetBook.id)?['chapter'] ??
+          0;
+      final candidateChapter =
+          (request.chapterIndex >= 0 &&
+                  request.chapterIndex < targetBook.chapters.length
+              ? request.chapterIndex
+              : fallbackChapter)
+          .clamp(0, targetBook.chapters.length - 1);
+
+      var audioChapter = candidateChapter;
+      var hasAudio = await _hasChapterRecording(targetBook.id, audioChapter);
+      if (!hasAudio) {
+        final listeningChapter = progress.listeningChapter(targetBook.id);
+        if (listeningChapter != null &&
+            listeningChapter >= 0 &&
+            listeningChapter < targetBook.chapters.length &&
+            listeningChapter != audioChapter &&
+            await _hasChapterRecording(targetBook.id, listeningChapter)) {
+          audioChapter = listeningChapter;
+          hasAudio = true;
+        }
+      }
+      if (!mounted) return;
+      if (hasAudio) {
+        if (Navigator.canPop(context)) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => ChapterNarrationScreen(
+              book: targetBook,
+              chapterIndex: audioChapter,
+              onSave: (chapter, offset) =>
+                  saveProgress(targetBook.id, chapter, offset),
+              playOnOpen: true,
+            ),
+          ),
+        );
+      } else if (!Navigator.canPop(context)) {
+        openBook(targetBook);
+      }
+      return;
+    }
+
+    // Default 'open' action: bring an already-open book screen to the foreground
+    // without stacking duplicates; otherwise open the active player or book.
+    if (Navigator.canPop(context)) return;
+    if (loadedParsed != null && loadedParsed.bookId == targetBook.id) {
+      final loadedChapter = loadedParsed.chapterIndex.clamp(
+        0,
+        targetBook.chapters.length - 1,
+      );
+      await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => ChapterNarrationScreen(
+            book: targetBook,
+            chapterIndex: loadedChapter,
+            onSave: (chapter, offset) =>
+                saveProgress(targetBook.id, chapter, offset),
+          ),
+        ),
+      );
+      return;
+    }
+    openBook(targetBook);
+  }
+
   Future<void> _openArticleImports() async {
     if (_showingArticleImports) return;
     _showingArticleImports = true;
@@ -469,6 +679,7 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
   void dispose() {
     progress.removeListener(_progressChanged);
     ArticleShare.stop();
+    homeWidget?.setLaunchListener(null);
     articles.removeListener(_articlesChanged);
     rss.removeListener(_articlesChanged);
     WidgetsBinding.instance.removeObserver(this);
@@ -537,6 +748,13 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       unawaited(narrationDelivery.reconcile());
     } catch (_) {
       /* Library remains usable even if restoration fails. */
+    } finally {
+      _libraryLoaded = true;
+      final pending = _pendingWidgetLaunch;
+      _pendingWidgetLaunch = null;
+      if (pending != null && mounted) {
+        unawaited(_handleWidgetLaunch(pending));
+      }
     }
   }
 

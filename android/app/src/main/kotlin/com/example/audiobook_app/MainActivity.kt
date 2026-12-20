@@ -58,6 +58,8 @@ class MainActivity : AudioServiceActivity() {
                 }
             }
         acceptArticleIntent(intent)
+        HomeWidgetBridge.attach(applicationContext, flutterEngine)
+        HomeWidgetBridge.acceptLaunchIntent(intent)
         shareChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dogreader/article_share")
         shareChannel?.setMethodCallHandler { call, result ->
             if (call.method == "takePendingTexts") {
@@ -106,6 +108,7 @@ class MainActivity : AudioServiceActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         acceptArticleIntent(intent)
+        HomeWidgetBridge.acceptLaunchIntent(intent)
     }
 
     private fun webUrl(uri: Uri?): String? =
@@ -148,6 +151,7 @@ class MainActivity : AudioServiceActivity() {
         shareChannel?.setMethodCallHandler(null)
         shareChannel = null
         shareListenerReady = false
+        HomeWidgetBridge.onActivityDetached()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }

@@ -1,0 +1,13 @@
+<resources>
+    <!-- Home screen widget (dark mode, aligned with app_theme.dart) -->
+    <color name="widget_surface">#181C28</color>
+    <color name="widget_surface_border">#2E354B</color>
+    <color name="widget_cover_bg">#2D2842</color>
+    <color name="widget_text_primary">#F3F0F8</color>
+    <color name="widget_text_secondary">#BBB7C6</color>
+    <color name="widget_accent">#B7A6F6</color>
+    <color name="widget_on_accent">#21182F</color>
+    <color name="widget_button_bg">#272E43</color>
+    <color name="widget_button_icon">#EBDEF9</color>
+    <color name="widget_progress_track">#353D54</color>
+</resources>

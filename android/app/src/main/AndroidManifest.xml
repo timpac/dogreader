@@ -68,6 +68,20 @@
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
+        <receiver
+            android:name=".DogreaderWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.audiobook_app.widget.ACTION_PLAY_PAUSE" />
+                <action android:name="com.example.audiobook_app.widget.ACTION_REWIND" />
+                <action android:name="com.example.audiobook_app.widget.ACTION_FAST_FORWARD" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/dogreader_widget_info" />
+        </receiver>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.media_diagnostics"

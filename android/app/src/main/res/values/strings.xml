@@ -1,0 +1,16 @@
+<resources>
+    <string name="widget_label">Dog Reader</string>
+    <string name="widget_description">Now-playing mini player with cover art and quick playback controls</string>
+    <string name="widget_default_title">Dog Reader</string>
+    <string name="widget_default_subtitle">Tap to open your library</string>
+    <string name="widget_status_idle">DOG READER</string>
+    <string name="widget_status_playing">NOW PLAYING</string>
+    <string name="widget_status_paused">PAUSED</string>
+    <string name="widget_skip_back_label">-15s</string>
+    <string name="widget_skip_forward_label">+30s</string>
+    <string name="widget_cd_cover">Book cover</string>
+    <string name="widget_cd_rewind">Rewind 15 seconds</string>
+    <string name="widget_cd_play">Play</string>
+    <string name="widget_cd_pause">Pause</string>
+    <string name="widget_cd_forward">Fast forward 30 seconds</string>
+</resources>
