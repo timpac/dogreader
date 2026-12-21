@@ -7,7 +7,7 @@ import 'dart:async';
 
 import 'package:path_provider/path_provider.dart';
 
-import 'package:epubx/epubx.dart' hide Image;
+import 'epub_import.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/material.dart';
@@ -446,12 +446,12 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
     try {
       final file = File('${(await bookDirectory()).path}/$bookId.epub');
       if (await file.exists()) {
-        final epub = await EpubReader.readBook(await file.readAsBytes());
-        final chapters = <ReaderChapter>[];
-        loadBookChapters(epub, chapters);
-        if (chapters.isNotEmpty) {
-          narrationDelivery.registerBookChapters(bookId, chapters);
-          return index >= 0 && index < chapters.length ? chapters[index] : null;
+        final epub = await importEpubBytes(await file.readAsBytes());
+        if (epub.chapters.isNotEmpty) {
+          narrationDelivery.registerBookChapters(bookId, epub.chapters);
+          return index >= 0 && index < epub.chapters.length
+              ? epub.chapters[index]
+              : null;
         }
       }
     } catch (_) {}
@@ -704,21 +704,17 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       await for (final entity in directory.list()) {
         if (entity is! File || !entity.path.endsWith('.epub')) continue;
         try {
-          final epub = await EpubReader.readBook(await entity.readAsBytes());
-          final chapters = <ReaderChapter>[];
-          loadBookChapters(epub, chapters);
-          if (chapters.isEmpty) continue;
-          final title = (epub.Title ?? '').trim();
-          final author = (epub.Author ?? '').trim();
+          final epub = await importEpubBytes(await entity.readAsBytes());
+          if (epub.chapters.isEmpty) continue;
           final bookId = entity.uri.pathSegments.last.replaceAll('.epub', '');
-          narrationDelivery.registerBookChapters(bookId, chapters);
+          narrationDelivery.registerBookChapters(bookId, epub.chapters);
           restored.add(
             ImportedBook(
-              title.isEmpty ? 'Untitled book' : title,
-              author.isEmpty ? 'Unknown author' : author,
-              chapters,
+              epub.title.isEmpty ? 'Untitled book' : epub.title,
+              epub.author.isEmpty ? 'Unknown author' : epub.author,
+              epub.chapters,
               bookId,
-              extractCover(epub),
+              epub.cover,
             ),
           );
         } catch (_) {
@@ -775,93 +771,6 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
   ReaderChapter parseChapter(String title, String rawHtml) =>
       parseReaderChapter(title, rawHtml);
 
-  Uint8List? extractCover(EpubBook epub) {
-    try {
-      final images = epub.Content?.Images;
-      if (images == null || images.isEmpty) return null;
-      final entries = images.entries.toList();
-      entries.sort((a, b) {
-        final ac = a.key.toLowerCase().contains('cover') ? 0 : 1;
-        final bc = b.key.toLowerCase().contains('cover') ? 0 : 1;
-        return ac.compareTo(bc);
-      });
-      for (final entry in entries) {
-        if (!entry.key.toLowerCase().contains('cover')) continue;
-        final dynamic image = entry.value;
-        final dynamic content = image.Content;
-        if (content is List<int>) return Uint8List.fromList(content);
-      }
-    } catch (_) {
-      /* A missing or unusual cover is not fatal. */
-    }
-    return null;
-  }
-
-  void collectChapters(List<EpubChapter> source, List<ReaderChapter> output,
-      Map<String, String> styleSheets) {
-    for (final chapter in source) {
-      final title = (chapter.Title ?? '').trim();
-      final parsed = parseReaderChapter(
-        title.isEmpty ? 'Section ${output.length + 1}' : title,
-        chapter.HtmlContent ?? '',
-        documentPath: chapter.ContentFileName ?? '',
-        styleSheets: styleSheets,
-      );
-      if (parsed.text.isNotEmpty) output.add(parsed);
-      collectChapters(chapter.SubChapters ?? [], output, styleSheets);
-    }
-  }
-
-  void loadBookChapters(EpubBook epub, List<ReaderChapter> output) {
-    final styleSheets = <String, String>{
-      for (final entry in (epub.Content?.Css ?? {}).entries)
-        entry.key: entry.value.Content ?? '',
-    };
-    collectChapters(epub.Chapters ?? [], output, styleSheets);
-    if (output.isNotEmpty) return;
-
-    final schema = epub.Schema;
-    final package = schema?.Package;
-    final spine = package?.Spine?.Items ?? [];
-    final manifest = package?.Manifest?.Items ?? [];
-    final htmlFiles = epub.Content?.Html ?? {};
-
-    for (final itemRef in spine) {
-      if (itemRef.IsLinear == false) continue;
-
-      final id = itemRef.IdRef;
-      if (id == null) continue;
-
-      final matches = manifest.where((item) => item.Id == id);
-      if (matches.isEmpty) continue;
-
-      final href = matches.first.Href;
-      if (href == null) continue;
-
-      final normalized = Uri.decodeFull(href).split('#').first;
-      final content =
-          htmlFiles[normalized] ??
-          htmlFiles.entries
-              .where(
-                (entry) =>
-                    entry.key == normalized ||
-                    entry.key.endsWith('/$normalized'),
-              )
-              .map((entry) => entry.value)
-              .firstOrNull;
-
-      final rawHtml = content?.Content;
-      if (rawHtml == null || rawHtml.isEmpty) continue;
-
-      final parsed = parseReaderChapter('Section ${output.length + 1}', rawHtml,
-          documentPath: normalized, styleSheets: styleSheets);
-
-      if (parsed.text.trim().isNotEmpty) {
-        output.add(parsed);
-      }
-    }
-  }
-
   Future<void> importBook() async {
     if (importing) return;
     setState(() => importing = true);
@@ -878,25 +787,21 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
         throw Exception('Android did not provide access to this EPUB.');
       }
 
-      final epub = await EpubReader.readBook(bytes);
-      final chapters = <ReaderChapter>[];
-      loadBookChapters(epub, chapters);
+      final epub = await importEpubBytes(bytes);
 
-      if (chapters.isEmpty) {
+      if (epub.chapters.isEmpty) {
         throw Exception('No readable chapters were found in this EPUB.');
       }
 
-      final title = (epub.Title ?? '').trim();
-      final author = (epub.Author ?? '').trim();
       final directory = await bookDirectory();
       final id = DateTime.now().microsecondsSinceEpoch.toString();
       await File('${directory.path}/$id.epub').writeAsBytes(bytes);
       final imported = ImportedBook(
-        title.isEmpty ? file.name : title,
-        author.isEmpty ? 'Unknown author' : author,
-        chapters,
+        epub.title.isEmpty ? file.name : epub.title,
+        epub.author.isEmpty ? 'Unknown author' : epub.author,
+        epub.chapters,
         id,
-        extractCover(epub),
+        epub.cover,
       );
       if (!mounted) return;
       setState(() {
