@@ -162,6 +162,22 @@ class NarrationDelivery extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  Future<void> removeBook(String book) async {
+    books.remove(book);
+    _chapters.remove(book);
+    final file = await queueFile;
+    if (await file.exists()) {
+      await updateNarrationJson(file, (data) {
+        final stored = data['books'];
+        if (stored is Map) {
+          final copy = Map<String, dynamic>.from(stored)..remove(book);
+          data['books'] = copy;
+        }
+      });
+    }
+    if (!_disposed) notifyListeners();
+  }
+
   void start() {
     if (_timer != null) return;
     _timer = Timer.periodic(const Duration(seconds: 12), (_) => reconcile());

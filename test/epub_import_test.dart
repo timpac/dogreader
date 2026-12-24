@@ -380,5 +380,225 @@ void main() {
       expect(parsed.chapters.first.text, contains('bright cold day in April'));
       expect(warnings.any((w) => w.contains('falling back to spine')), isTrue);
     });
+
+    test('12-part EPUB with missing cover image and TOC referencing only part1 imports all 12 parts', () async {
+      final manifestParts = StringBuffer();
+      final spineParts = StringBuffer();
+      final extraFiles = <String, List<int>>{};
+      for (var i = 1; i <= 12; i++) {
+        manifestParts.writeln(
+          '<item id="part$i" href="part$i.xhtml" media-type="application/xhtml+xml"/>',
+        );
+        spineParts.writeln('<itemref idref="part$i" linear="yes"/>');
+        extraFiles['OEBPS/part$i.xhtml'] = utf8.encode('''<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Part $i</title></head>
+  <body><h1>Part $i</h1><p>Unique narrative content for part number $i of the novel.</p></body>
+</html>''');
+      }
+
+      final epubBytes = _buildTestEpub(
+        title: "The King's Coat",
+        author: 'Dewey Lambdin',
+        metadataExtra: '<meta name="cover" content="images/pic_1.jpg"/>',
+        manifestExtra: '''
+          <item id="missing_cover" href="images/pic_1.jpg" media-type="image/jpeg"/>
+          $manifestParts
+        ''',
+        spineItems: spineParts.toString(),
+        navSrc: 'part1.xhtml',
+        extraFiles: extraFiles,
+      );
+
+      final warnings = <String>[];
+      final parsed = await importEpubBytes(epubBytes, onWarning: warnings.add);
+
+      expect(parsed.title, "The King's Coat");
+      expect(parsed.author, 'Dewey Lambdin');
+      expect(parsed.cover, isNull);
+      expect(parsed.chapters, hasLength(12));
+      for (var i = 1; i <= 12; i++) {
+        expect(
+          parsed.chapters[i - 1].text,
+          contains('Unique narrative content for part number $i'),
+        );
+      }
+      expect(warnings.any((w) => w.contains('images/pic_1.jpg')), isTrue);
+      expect(warnings.any((w) => w.contains('part2.xhtml')), isTrue);
+    });
+
+    test('spine fallback respects explicit linear="yes" and logs skipped linear="no" and missing items', () async {
+      final manifestParts = StringBuffer();
+      final spineParts = StringBuffer()
+        ..writeln('<itemref idref="cover_page" linear="no"/>')
+        ..writeln('<itemref idref="ghost_missing_id" linear="yes"/>');
+      final extraFiles = <String, List<int>>{
+        'OEBPS/cover.xhtml': utf8.encode(
+          '<html><body><p>Cover page</p></body></html>',
+        ),
+      };
+      manifestParts.writeln(
+        '<item id="cover_page" href="cover.xhtml" media-type="application/xhtml+xml"/>',
+      );
+      for (var i = 1; i <= 12; i++) {
+        manifestParts.writeln(
+          '<item id="part$i" href="part$i.xhtml" media-type="application/xhtml+xml"/>',
+        );
+        spineParts.writeln('<itemref idref="part$i" linear="yes"/>');
+        extraFiles['OEBPS/part$i.xhtml'] = utf8.encode(
+          '<html><body><p>Spine chapter $i body text.</p></body></html>',
+        );
+      }
+
+      final epubBytes = _buildTestEpub(
+        manifestExtra: manifestParts.toString(),
+        spineItems: spineParts.toString(),
+        navSrc: 'missing_toc_target.xhtml',
+        extraFiles: extraFiles,
+      );
+
+      final warnings = <String>[];
+      final parsed = await importEpubBytes(epubBytes, onWarning: warnings.add);
+
+      expect(parsed.chapters, hasLength(12));
+      for (var i = 1; i <= 12; i++) {
+        expect(parsed.chapters[i - 1].text, contains('Spine chapter $i body text.'));
+      }
+      expect(
+        warnings.any((w) => w.contains('cover_page') && w.contains('linear="no"')),
+        isTrue,
+      );
+      expect(
+        warnings.any((w) => w.contains('ghost_missing_id') && w.contains('manifest')),
+        isTrue,
+      );
+    });
+
+    test('partial TOC with gaps preserves reading order across unreferenced spine parts', () async {
+      final containerXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>''';
+      final opfXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Split Novel</dc:title>
+    <dc:creator>Author</dc:creator>
+    <dc:identifier id="BookId">urn:uuid:split-novel</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="p1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p2" href="part2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p3" href="part3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="p4" href="part4.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="p1" linear="yes"/>
+    <itemref idref="p2" linear="yes"/>
+    <itemref idref="p3" linear="yes"/>
+    <itemref idref="p4" linear="yes"/>
+  </spine>
+</package>''';
+      final ncxXml = '''<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:split-novel"/></head>
+  <docTitle><text>Split Novel</text></docTitle>
+  <navMap>
+    <navPoint id="np-1" playOrder="1">
+      <navLabel><text>Book One</text></navLabel>
+      <content src="part1.xhtml"/>
+    </navPoint>
+    <navPoint id="np-2" playOrder="2">
+      <navLabel><text>Book Two</text></navLabel>
+      <content src="part3.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>''';
+
+      final epubBytes = _buildStoredZip({
+        'mimetype': utf8.encode('application/epub+zip'),
+        'META-INF/container.xml': utf8.encode(containerXml),
+        'OEBPS/content.opf': utf8.encode(opfXml),
+        'OEBPS/toc.ncx': utf8.encode(ncxXml),
+        'OEBPS/part1.xhtml': utf8.encode('<html><body><p>Alpha one</p></body></html>'),
+        'OEBPS/part2.xhtml': utf8.encode('<html><body><p>Beta two</p></body></html>'),
+        'OEBPS/part3.xhtml': utf8.encode('<html><body><p>Gamma three</p></body></html>'),
+        'OEBPS/part4.xhtml': utf8.encode('<html><body><p>Delta four</p></body></html>'),
+      });
+
+      final parsed = await importEpubBytes(epubBytes);
+      expect(parsed.chapters, hasLength(4));
+      expect(parsed.chapters[0].title, 'Book One');
+      expect(parsed.chapters[0].text, contains('Alpha one'));
+      expect(parsed.chapters[1].text, contains('Beta two'));
+      expect(parsed.chapters[2].title, 'Book Two');
+      expect(parsed.chapters[2].text, contains('Gamma three'));
+      expect(parsed.chapters[3].text, contains('Delta four'));
+    });
+
+    test('malformed UTF-8 and invalid manifest asset entries do not drop subsequent chapters', () async {
+      final invalidUtf8Html = <int>[
+        ...utf8.encode('<html><body><p>Part 2 smart quote '),
+        0x92, // Invalid UTF-8 byte (Windows-1252 apostrophe)
+        ...utf8.encode(' survives.</p></body></html>'),
+      ];
+      final epubBytes = _buildTestEpub(
+        manifestExtra: '''
+          <item id="broken_no_href" media-type="image/jpeg"/>
+          <item href="fonts/custom.ttf"/>
+          <item id="part1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+          <item id="part2" href="part2.xhtml" media-type="application/xhtml+xml"/>
+          <item id="part3" href="part3.xhtml" media-type="application/xhtml+xml"/>
+        ''',
+        spineItems: '''
+          <itemref idref="part1" linear="yes"/>
+          <itemref idref="part2" linear="yes"/>
+          <itemref idref="part3" linear="yes"/>
+        ''',
+        navSrc: 'part1.xhtml',
+        extraFiles: {
+          'OEBPS/part1.xhtml': utf8.encode('<html><body><p>Part 1 text.</p></body></html>'),
+          'OEBPS/part2.xhtml': invalidUtf8Html,
+          'OEBPS/part3.xhtml': utf8.encode('<html><body><p>Part 3 text.</p></body></html>'),
+        },
+      );
+
+      final warnings = <String>[];
+      final parsed = await importEpubBytes(epubBytes, onWarning: warnings.add);
+
+      expect(parsed.chapters, hasLength(3));
+      expect(parsed.chapters[0].text, contains('Part 1 text.'));
+      expect(parsed.chapters[1].text, contains('Part 2 smart quote'));
+      expect(parsed.chapters[2].text, contains('Part 3 text.'));
+      expect(warnings.any((w) => w.contains('broken_no_href')), isTrue);
+    });
+
+    test('normal EPUB with short front-matter before Chapter 1 preserves chapter 0 index', () async {
+      final epubBytes = _buildTestEpub(
+        manifestExtra: '''
+          <item id="title_page" href="text/title.xhtml" media-type="application/xhtml+xml"/>
+          <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+        ''',
+        spineItems: '''
+          <itemref idref="title_page"/>
+          <itemref idref="ch1"/>
+          <itemref idref="ch2"/>
+        ''',
+        navSrc: 'text/ch1.xhtml',
+        extraFiles: {
+          'OEBPS/text/title.xhtml': utf8.encode('<html><body><p>Test Novel</p></body></html>'),
+          'OEBPS/text/ch2.xhtml': utf8.encode('<html><body><p>Chapter Two text.</p></body></html>'),
+        },
+      );
+
+      final parsed = await importEpubBytes(epubBytes);
+      expect(parsed.chapters, hasLength(2));
+      expect(parsed.chapters[0].title, 'Chapter One');
+      expect(parsed.chapters[0].text, contains('bright cold day in April'));
+      expect(parsed.chapters[1].text, contains('Chapter Two text.'));
+    });
   });
 }
