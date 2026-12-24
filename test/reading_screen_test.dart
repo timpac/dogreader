@@ -49,4 +49,81 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.binding.setSurfaceSize(null);
   });
+
+  testWidgets('footer shows whole-book page count and Tap to jump navigates across chapters', (tester) async {
+    final savedPositions = <(int, int)>[];
+    final chapters = [
+      for (var i = 1; i <= 4; i++)
+        parseReaderChapter(
+          'Part $i',
+          List.filled(
+            60,
+            '<p>Chapter $i unique prose paragraph with enough words to span multiple reader pages cleanly.</p>',
+          ).join(),
+        ),
+    ];
+    final book = ImportedBook('Four Part Novel', 'Author', chapters, 'four-part', null);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ReadingScreen(
+          book: book,
+          chapterIndex: 0,
+          initialOffset: 0,
+          onSave: (ch, offset) async {
+            savedPositions.add((ch, offset));
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final dynamic state = tester.state(find.byType(ReadingScreen));
+    final int ch0Pages = (state.pages as List).length;
+    final int totalPages = state.totalBookPages as int;
+    expect(ch0Pages, greaterThan(1));
+    expect(totalPages, greaterThan(ch0Pages * 3));
+    expect(find.text('1 / $totalPages  •  Tap to jump'), findsOneWidget);
+
+    // Open Tap to jump and verify it shows whole-book total and current chapter title.
+    await tester.tap(find.textContaining('Tap to jump'));
+    await tester.pumpAndSettle();
+    expect(find.text('Jump to page'), findsOneWidget);
+    expect(find.text('Page 1 of $totalPages'), findsOneWidget);
+    expect(find.text('Part 1'), findsWidgets);
+
+    // Scrub slider to the end of the book (last page in Part 4) and confirm.
+    final sliderFinder = find.byType(Slider);
+    expect(sliderFinder, findsOneWidget);
+    final sliderWidget = tester.widget<Slider>(sliderFinder);
+    expect(sliderWidget.max, (totalPages - 1).toDouble());
+    sliderWidget.onChanged!((totalPages - 1).toDouble());
+    await tester.pumpAndSettle();
+    expect(find.text('Page $totalPages of $totalPages'), findsOneWidget);
+    expect(find.text('Part 4'), findsOneWidget);
+
+    await tester.tap(find.text('Go to page'));
+    await tester.pumpAndSettle();
+
+    expect(state.chapterIndex, 3);
+    expect(state.currentBookPage, totalPages - 1);
+    expect(find.text('$totalPages / $totalPages  •  Tap to jump'), findsOneWidget);
+    expect(savedPositions.last.$1, 3);
+
+    // Jump directly into Part 2's first page, then turn back 1 page -> lands on Part 1's last page.
+    state.jumpToBookPage(ch0Pages);
+    await tester.pumpAndSettle();
+    expect(state.chapterIndex, 1);
+    expect(state.currentPage, 0);
+    expect(state.currentBookPage, ch0Pages);
+    expect(find.text('${ch0Pages + 1} / $totalPages  •  Tap to jump'), findsOneWidget);
+
+    state.turnPage(-1);
+    await tester.pumpAndSettle();
+    expect(state.chapterIndex, 0);
+    expect(state.currentBookPage, ch0Pages - 1);
+    expect(find.text('$ch0Pages / $totalPages  •  Tap to jump'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }
