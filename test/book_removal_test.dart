@@ -9,6 +9,7 @@ import 'package:audiobook_app/narration_delivery.dart';
 import 'package:audiobook_app/narration_files.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+// ignore: depend_on_referenced_packages
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 class _TestPaths extends PathProviderPlatform {
