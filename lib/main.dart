@@ -36,6 +36,8 @@ import 'narration_options.dart';
 import 'narration_cost.dart';
 import 'narration_dictionary.dart';
 import 'narration_dictionary_screen.dart';
+import 'text_sanitizer.dart';
+import 'text_cleanup_screen.dart';
 import 'narration_preview.dart';
 import 'article_import.dart';
 import 'article_library.dart';
@@ -115,10 +117,32 @@ Future<void> main() async {
   final appearance = ThemePreferences();
   await appearance.load();
   await narrationDictionary.load();
+  await textSanitizer.load();
   await narrationCostTracker.load();
   runApp(NarrationPlaybackScope(
     handler: audioHandler, child: AudiobookApp(appearance: appearance),
   ));
+}
+
+/// Shared entry point for Settings, library book menus, and reading view.
+Future<void> openTextCleanup(
+  BuildContext context, {
+  required Map<String, String> bookTitles,
+  String? bookId,
+  Future<void> Function(String bookId)? onReapplyBook,
+}) async {
+  if (!context.mounted) return;
+  await Navigator.push(
+    context,
+    MaterialPageRoute<void>(
+      builder: (_) => TextCleanupScreen(
+        sanitizer: textSanitizer,
+        bookTitles: bookTitles,
+        initialBookId: bookId,
+        onReapplyBook: onReapplyBook,
+      ),
+    ),
+  );
 }
 
 /// Shared entry point for Settings and the book's narration queue.
@@ -876,6 +900,7 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       );
       await narrationDelivery.removeBook(book.id);
       await progress.removeBook(book.id);
+      await textSanitizer.removeBook(book.id);
       if (!mounted) return;
       setState(() {
         books.removeWhere((item) => item.id == book.id);
@@ -890,6 +915,37 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
         SnackBar(content: Text('Could not remove ${book.title}: $error')),
       );
     }
+  }
+
+  /// Re-reads an already-imported book from its untouched source `.epub` (when
+  /// present) and bumps the sanitizer revision so cached reader text refreshes.
+  Future<void> reapplyBookCleanup(String bookId) async {
+    try {
+      final file = File('${(await bookDirectory()).path}/$bookId.epub');
+      if (await file.exists()) {
+        final epub = await importEpubBytes(await file.readAsBytes());
+        if (epub.chapters.isNotEmpty) {
+          narrationDelivery.registerBookChapters(bookId, epub.chapters);
+          final index = books.indexWhere((b) => b.id == bookId);
+          if (index != -1 && mounted) {
+            final existing = books[index];
+            setState(() {
+              books[index] = ImportedBook(
+                epub.title.isEmpty ? existing.title : epub.title,
+                epub.author.isEmpty ? existing.author : epub.author,
+                epub.chapters,
+                bookId,
+                epub.cover ?? existing.cover,
+              );
+              sortBooks();
+            });
+          }
+        }
+      }
+    } catch (_) {
+      // Keep existing chapters intact if re-reading fails.
+    }
+    textSanitizer.reapply();
   }
 
   @override
@@ -978,6 +1034,17 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
           subtitle: const Text('Pronunciations and Do Not Narrate rules'),
           onTap: () => openNarrationDictionary(context,
             bookTitles: {for (final b in books) b.id: b.title}),
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.auto_fix_high_outlined),
+          title: const Text('Text Cleanup'),
+          subtitle: const Text('OCR sanitizer toggles and custom regex rules'),
+          onTap: () => openTextCleanup(
+            context,
+            bookTitles: {for (final b in books) b.id: b.title},
+            onReapplyBook: reapplyBookCleanup,
+          ),
         ),
         const SizedBox(height: 24),
         Card(
@@ -1253,13 +1320,38 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
                     tooltip: 'Book options',
                     itemBuilder: (_) => const [
                       PopupMenuItem(
+                        value: 'cleanup',
+                        child: Text('Text Cleanup'),
+                      ),
+                      PopupMenuItem(
+                        value: 'reapply',
+                        child: Text('Re-apply Cleanup'),
+                      ),
+                      PopupMenuItem(
                         value: 'remove',
                         child: Text('Remove from library'),
                       ),
                     ],
-                    onSelected: (action) {
-                      if (action == 'remove') {
-                        removeBook(book);
+                    onSelected: (action) async {
+                      if (action == 'cleanup') {
+                        await openTextCleanup(
+                          context,
+                          bookTitles: {for (final b in books) b.id: b.title},
+                          bookId: book.id,
+                          onReapplyBook: reapplyBookCleanup,
+                        );
+                      } else if (action == 'reapply') {
+                        await reapplyBookCleanup(book.id);
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Re-applied text cleanup to ${book.title}.',
+                            ),
+                          ),
+                        );
+                      } else if (action == 'remove') {
+                        await removeBook(book);
                       }
                     },
                   ),
@@ -2220,6 +2312,7 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
     );
     await narrationDelivery.load();
     await narrationDictionary.load();
+    await textSanitizer.load();
     await narrationCostTracker.load();
     try {
       final file = await queueFile;
@@ -2290,6 +2383,7 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
             'voice',
             'model_version',
             'settings',
+            'text_sanitizer',
             'narration_dictionary',
             'narration_offsets',
             'offlineJobId',
@@ -2524,9 +2618,13 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
 
   int _chapterSpokenCharacters(int index) {
     if (index < 0 || index >= widget.book.chapters.length) return 0;
+    final sanitized = textSanitizer.sanitizeChapter(
+      widget.book.chapters[index],
+      bookId: widget.book.id,
+    );
     final transformed = narrationDictionary
         .effective(widget.book.id)
-        .transform(widget.book.chapters[index]);
+        .transform(sanitized);
     return transformed.text.trim().isEmpty ? 0 : transformed.text.runes.length;
   }
 
@@ -2595,6 +2693,7 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
       'previousRecording': jobs[index]?['previousRecording'] ?? jobs[index],
       'status': 'waiting',
       ...preference.toJson(),
+      'text_sanitizer': textSanitizer.effective(widget.book.id).toJson(),
       'narration_dictionary': narrationDictionary
           .effective(widget.book.id)
           .toJson(),
@@ -2650,6 +2749,7 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
           'previousRecording': jobs[index]?['previousRecording'] ?? jobs[index],
         'status': i == 0 ? 'generating' : 'waiting',
         ...preference.toJson(),
+        'text_sanitizer': textSanitizer.effective(widget.book.id).toJson(),
         'narration_dictionary': narrationDictionary
             .effective(widget.book.id)
             .toJson(),
@@ -2821,6 +2921,7 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
       final job = <String, dynamic>{
         'status': 'waiting',
         ...preference.toJson(),
+        'text_sanitizer': textSanitizer.effective(widget.book.id).toJson(),
         'narration_dictionary': narrationDictionary
             .effective(widget.book.id)
             .toJson(),
@@ -3176,11 +3277,27 @@ class _NarrationQueueScreenState extends State<NarrationQueueScreen> {
     final job = jobs[index];
     if (job == null) return false;
     final chapter = widget.book.chapters[index];
+    final oldSanitizerSnapshot = job['text_sanitizer'];
+    final oldChapter = oldSanitizerSnapshot is Map
+        ? TextSanitizerConfig.fromJson(
+            Map<String, dynamic>.from(oldSanitizerSnapshot),
+          ).sanitizeChapter(chapter)
+        : chapter;
     final snapshot = job['narration_dictionary'];
     final old = snapshot is Map
-        ? NarrationDictionaryConfig.fromJson(Map<String, dynamic>.from(snapshot)).transform(chapter).text
-        : chapter.text;
-    return narrationDictionary.effective(widget.book.id).transform(chapter).text != old;
+        ? NarrationDictionaryConfig.fromJson(Map<String, dynamic>.from(snapshot))
+            .transform(oldChapter)
+            .text
+        : oldChapter.text;
+    final currentChapter = textSanitizer.sanitizeChapter(
+      chapter,
+      bookId: widget.book.id,
+    );
+    return narrationDictionary
+            .effective(widget.book.id)
+            .transform(currentChapter)
+            .text !=
+        old;
   }
 
   Future<void> checkJobs() async {
@@ -3515,19 +3632,54 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
   double _cachedLayoutHeight = -1;
   double _cachedLayoutFont = -1;
   final Map<int, _PaginatedChapter> _chapterPagesCache = {};
+  final Map<int, ReaderChapter> _sanitizedChapterCache = {};
+  int _sanitizerRevision = -1;
   bool _paginating = false;
+
+  ReaderChapter _chapterAt(int index) {
+    if (_sanitizerRevision != textSanitizer.revision) {
+      _sanitizerRevision = textSanitizer.revision;
+      _sanitizedChapterCache.clear();
+    }
+    return _sanitizedChapterCache.putIfAbsent(
+      index,
+      () => textSanitizer.sanitizeChapter(
+        widget.book.chapters[index],
+        bookId: widget.book.id,
+      ),
+    );
+  }
+
+  void _onSanitizerChanged() {
+    if (!mounted) return;
+    _sanitizerRevision = textSanitizer.revision;
+    _sanitizedChapterCache.clear();
+    _chapterPagesCache.clear();
+    ++_layoutGeneration;
+    ++_backgroundPaginationGeneration;
+    ++_paginationGeneration;
+    final maxLen = _chapterAt(chapterIndex).text.length;
+    setState(() {
+      currentOffset = currentOffset.clamp(0, maxLen);
+      _paginating = false;
+      pages = [];
+      previousWidth = -1;
+      _cachedLayoutWidth = -1;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
     unawaited(narrationDelivery.reconcile());
     WidgetsBinding.instance.addObserver(this);
+    textSanitizer.addListener(_onSanitizerChanged);
     chapterIndex = widget.chapterIndex;
     currentOffset = widget.initialOffset;
     if (widget.continuous) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_articleScroll.hasClients) return;
-        final length = widget.book.chapters[chapterIndex].text.length;
+        final length = _chapterAt(chapterIndex).text.length;
         if (length > 0) _articleScroll.jumpTo(_articleScroll.position.maxScrollExtent * (currentOffset / length).clamp(0.0, 1.0));
       });
     }
@@ -3543,7 +3695,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     int end, {
     TextStyle? baseStyle,
   }) {
-    final chapter = widget.book.chapters[targetChapter];
+    final chapter = _chapterAt(targetChapter);
     final text = chapter.text;
     // Restrict style checks to ranges intersecting this page. Pagination
     // invokes this method many times; scanning the whole chapter for every
@@ -3591,7 +3743,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     var measuredChars = 0;
     var measuredPages = 0;
     for (final entry in _chapterPagesCache.entries) {
-      final textLen = widget.book.chapters[entry.key].text.length;
+      final textLen = _chapterAt(entry.key).text.length;
       if (textLen > 0 && entry.value.pages.isNotEmpty) {
         measuredChars += textLen;
         measuredPages += entry.value.pages.length;
@@ -3609,7 +3761,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     final cached = _chapterPagesCache[index];
     if (cached != null) return cached.pages.length;
     if (index == chapterIndex && pages.isNotEmpty) return pages.length;
-    final len = widget.book.chapters[index].text.length;
+    final len = _chapterAt(index).text.length;
     if (len == 0) return 1;
     return math.max(1, (len / _estimatedCharsPerPage()).ceil());
   }
@@ -3713,7 +3865,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     int yieldEvery = 2,
     Duration yieldDelay = const Duration(milliseconds: 1),
   }) async {
-    final text = widget.book.chapters[targetChapter].text;
+    final text = _chapterAt(targetChapter).text;
     final painter = TextPainter(textDirection: TextDirection.ltr);
     bool fits(int start, int end) {
       painter.text = styledPageFor(
@@ -3923,7 +4075,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     }
 
     final chapterCount = counts[location.chapter];
-    final textLength = widget.book.chapters[location.chapter].text.length;
+    final textLength = _chapterAt(location.chapter).text.length;
     final estimatedOffset = chapterCount <= 1
         ? 0
         : ((location.localPage / chapterCount) * textLength)
@@ -4045,10 +4197,10 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     if (next < 0 || next >= widget.book.chapters.length) return;
     unawaited(narrationDelivery.reconcile());
     if (markPreviousComplete && next > chapterIndex) {
-      _saveReading(chapterIndex, widget.book.chapters[chapterIndex].text.length, activate: false);
+      _saveReading(chapterIndex, _chapterAt(chapterIndex).text.length, activate: false);
     }
     final clampedOffset =
-        targetOffset.clamp(0, widget.book.chapters[next].text.length);
+        targetOffset.clamp(0, _chapterAt(next).text.length);
     setState(() {
       chapterIndex = next;
       currentOffset = clampedOffset;
@@ -4070,7 +4222,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
       );
     } else if (target >= pages.length) {
       if (chapterIndex == widget.book.chapters.length - 1) {
-        currentOffset = widget.book.chapters[chapterIndex].text.length;
+        currentOffset = _chapterAt(chapterIndex).text.length;
         saveCurrent();
       } else {
         changeChapter(chapterIndex + 1);
@@ -4078,7 +4230,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     } else if (target < 0 && chapterIndex > 0) {
       changeChapter(
         chapterIndex - 1,
-        targetOffset: widget.book.chapters[chapterIndex - 1].text.length,
+        targetOffset: _chapterAt(chapterIndex - 1).text.length,
         markPreviousComplete: false,
       );
     }
@@ -4089,6 +4241,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     ++_paginationGeneration;
     ++_layoutGeneration;
     ++_backgroundPaginationGeneration;
+    textSanitizer.removeListener(_onSanitizerChanged);
     WidgetsBinding.instance.removeObserver(this);
     // Do not use ModalRoute.of(context) during disposal.
     _saveReading(chapterIndex, currentOffset, activate: false);
@@ -4103,7 +4256,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
       currentOffset = starts[currentPage];
     }
     saveCurrent();
-    final textLength = widget.book.chapters[chapterIndex].text.length;
+    final textLength = _chapterAt(chapterIndex).text.length;
     final fraction = textLength == 0
         ? 0.0
         : (currentOffset / textLength).clamp(0.0, 1.0);
@@ -4120,7 +4273,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
-    final chapter = widget.book.chapters[chapterIndex];
+    final chapter = _chapterAt(chapterIndex);
     final pageChapter = chapterIndex;
     return Scaffold(
       appBar: AppBar(
@@ -4143,6 +4296,34 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
               fontSize = (fontSize + 2).clamp(14.0, 32.0);
             }),
             icon: const Icon(Icons.text_increase),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Book menu',
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'cleanup',
+                child: Text('Text Cleanup'),
+              ),
+              PopupMenuItem(
+                value: 'reapply',
+                child: Text('Re-apply Cleanup'),
+              ),
+            ],
+            onSelected: (action) async {
+              if (action == 'cleanup') {
+                await openTextCleanup(
+                  context,
+                  bookTitles: {widget.book.id: widget.book.title},
+                  bookId: widget.book.id,
+                );
+              } else if (action == 'reapply') {
+                textSanitizer.reapply();
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Re-applied text cleanup.')),
+                );
+              }
+            },
           ),
         ],
       ),

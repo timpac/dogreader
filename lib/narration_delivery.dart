@@ -11,6 +11,7 @@ import 'narration_files.dart';
 import 'narration_options.dart';
 import 'narration_storage.dart';
 import 'reader_content.dart';
+import 'text_sanitizer.dart';
 
 class DeliveryHttpError implements Exception {
   DeliveryHttpError(this.status);
@@ -399,20 +400,26 @@ class NarrationDelivery extends ChangeNotifier {
             text is! String ||
             job['narration_offsets'] == null) &&
         sourceChapter != null) {
+      final sanitizerSnapshot = job['text_sanitizer'];
+      final sanitizedChapter = sanitizerSnapshot is Map
+          ? TextSanitizerConfig.fromJson(
+              Map<String, dynamic>.from(sanitizerSnapshot),
+            ).sanitizeChapter(sourceChapter)
+          : sourceChapter;
       final snapshot = job['narration_dictionary'];
       final transformed = snapshot is Map
           ? NarrationDictionaryConfig.fromJson(
               Map<String, dynamic>.from(snapshot),
-            ).transform(sourceChapter)
+            ).transform(sanitizedChapter)
           : const NarrationDictionaryConfig(
               ignoreSeparators: false,
-            ).transform(sourceChapter);
+            ).transform(sanitizedChapter);
       if (transformed.text.trim().isEmpty) {
         throw StateError(
           'This chapter is silent under the current dictionary. Disable its silence rules to generate audio.',
         );
       }
-      title = sourceChapter.title;
+      title = sanitizedChapter.title;
       text = transformed.text;
       job['title'] = title;
       job['text'] = text;
