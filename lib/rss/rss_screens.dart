@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 
 import '../article_import.dart';
 import '../article_library.dart';
+import '../reader_content.dart';
+import '../text_sanitizer.dart';
 import 'rss_authors.dart';
 import 'rss_controller.dart';
 import 'rss_models.dart';
@@ -983,7 +985,7 @@ class _RssArticleReadingScreenState extends State<RssArticleReadingScreen> with 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.controller,
+      listenable: Listenable.merge([widget.controller, textSanitizer]),
       builder: (context, _) {
         final article = widget.controller.articleById(_currentArticleId);
         if (article == null) {
@@ -1162,7 +1164,10 @@ class _RssArticleReadingScreenState extends State<RssArticleReadingScreen> with 
                 Padding(
                   padding: const EdgeInsets.only(bottom: 16),
                   child: SelectableText(
-                    article.summaryPreview,
+                    textSanitizer.sanitizeText(
+                      article.summaryPreview,
+                      bookId: article.id,
+                    ),
                     style: _bodyStyle(context),
                   ),
                 ),
@@ -1456,6 +1461,51 @@ class _RssArticleReadingScreenState extends State<RssArticleReadingScreen> with 
     ArticleBlock block,
     TextStyle baseStyle,
   ) {
+    final config = textSanitizer.effective(_currentArticleId);
+    if (!config.isNoOp) {
+      final sanitized = config.sanitizeChapter(
+        ReaderChapter(
+          '',
+          block.text,
+          [
+            for (final s in block.spans)
+              StyledRange(s.start, s.end, italic: s.italic, bold: s.bold),
+          ],
+        ),
+      );
+      final text = sanitized.text;
+      if (sanitized.ranges.isEmpty) {
+        return TextSpan(text: text, style: baseStyle);
+      }
+      final children = <InlineSpan>[];
+      for (var i = 0; i < text.length;) {
+        var nextBoundary = text.length;
+        var bold = false;
+        var italic = false;
+        for (final r in sanitized.ranges) {
+          if (r.start <= i && r.end > i) {
+            bold |= r.bold;
+            italic |= r.italic;
+            if (r.end < nextBoundary) nextBoundary = r.end;
+          } else if (r.start > i && r.start < nextBoundary) {
+            nextBoundary = r.start;
+          }
+        }
+        final segment = text.substring(i, nextBoundary.clamp(i, text.length));
+        children.add(
+          TextSpan(
+            text: segment,
+            style: baseStyle.copyWith(
+              fontWeight: bold ? FontWeight.w700 : baseStyle.fontWeight,
+              fontStyle: italic ? FontStyle.italic : baseStyle.fontStyle,
+            ),
+          ),
+        );
+        i = nextBoundary <= i ? i + 1 : nextBoundary;
+      }
+      return TextSpan(children: children);
+    }
+
     final text = block.text;
     if (block.spans.isEmpty) {
       return TextSpan(text: text, style: baseStyle);

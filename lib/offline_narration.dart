@@ -11,6 +11,7 @@ import 'narration_dictionary.dart';
 import 'narration_storage.dart';
 import 'reader_content.dart';
 import 'offline_reader_text.dart';
+import 'text_sanitizer.dart';
 
 const offlineChannel = MethodChannel('dogreader3.kokoro');
 const offlineVoices = {3: 'af_heart', 16: 'am_michael', 21: 'bf_emma'};
@@ -274,22 +275,25 @@ class OfflineNarration extends ChangeNotifier with WidgetsBindingObserver {
     if (await offlineChannel.invokeMethod<bool>('notificationPermission') != true) {
       throw StateError('Allow notifications to generate in the background.');
     }
+    final sanitizer = textSanitizer.effective(bookId);
+    final sanitized = sanitizer.sanitizeChapter(chapter);
     final dictionary = narrationDictionary.effective(bookId);
-    final spoken = dictionary.transform(chapter);
+    final spoken = dictionary.transform(sanitized);
     final engineText = offlineReaderText(spoken.text);
     if (spoken.text.trim().isEmpty) throw StateError('Chapter is silent under the current dictionary.');
     final model = jsonDecode(modelManifest) as Map;
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     final metadata = <String, dynamic>{
       'key': '$bookId:$index', 'bookId': bookId, 'chapterIndex': index,
-      'bookTitle': bookTitle, 'chapterTitle': chapter.title,
+      'bookTitle': bookTitle, 'chapterTitle': sanitized.title,
       'engine': 'kokoro_offline', 'voice': offlineVoices[sid], 'model_version': 'kokoro-82m-fp32',
       'modelSha256': model['files']['model.onnx']['sha256'],
       'frontend': 'misaki-fonnx-1.2.0-api28-v1',
       'settings': {'threads': threads, 'sid': sid, 'speed': 1.0, 'runtime': 'sherpa_onnx 2.0.1 CPU'},
-      'sourceSha256': sha256.convert(utf8.encode(chapter.text)).toString(),
+      'sourceSha256': sha256.convert(utf8.encode(sanitized.text)).toString(),
       'readerWhitespaceNormalization': 'reader-paragraph-indent-v1',
       'spokenSha256': sha256.convert(utf8.encode(engineText)).toString(),
+      'text_sanitizer': sanitizer.toJson(),
       'narration_dictionary': dictionary.toJson(), 'narration_offsets': spoken.offsets,
     };
     await offlineChannel.invokeMethod('startGeneration', {
