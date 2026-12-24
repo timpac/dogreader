@@ -287,6 +287,64 @@ class BookProgress extends ChangeNotifier {
       _audio = committed!;
     });
   }
+
+  Future<void> removeBook(String book) {
+    return _enqueue(() async {
+      _readerSessions.remove(book);
+      final root = await _directory();
+
+      final readingFile = File('${root.path}/reading_state.json');
+      if (await readingFile.exists()) {
+        Map<String, dynamic>? committed;
+        await updateNarrationJson(readingFile, (data) {
+          for (final sectionKey in const [
+            'positions',
+            'chapterProgress',
+            'readingActivity',
+            'lastOpened',
+          ]) {
+            final section = data[sectionKey];
+            if (section is Map) {
+              final copy = Map<String, dynamic>.from(section)..remove(book);
+              data[sectionKey] = copy;
+            }
+          }
+          committed = data;
+        });
+        if (committed != null) _reading = committed!;
+      } else {
+        for (final sectionKey in const [
+          'positions',
+          'chapterProgress',
+          'readingActivity',
+          'lastOpened',
+        ]) {
+          final section = _reading[sectionKey];
+          if (section is Map) section.remove(book);
+        }
+      }
+
+      final audioFile = File('${root.path}/narration_state.json');
+      final prefix = '$book:';
+      if (await audioFile.exists()) {
+        Map<String, dynamic>? committed;
+        await updateNarrationJson(audioFile, (data) {
+          data.removeWhere((key, _) => key.startsWith(prefix));
+          final progressMap = data['_bookProgress'];
+          if (progressMap is Map) {
+            final copy = Map<String, dynamic>.from(progressMap)..remove(book);
+            data['_bookProgress'] = copy;
+          }
+          committed = data;
+        });
+        if (committed != null) _audio = committed!;
+      } else {
+        _audio.removeWhere((key, _) => key.startsWith(prefix));
+        final progressMap = _audio['_bookProgress'];
+        if (progressMap is Map) progressMap.remove(book);
+      }
+    });
+  }
 }
 
 final bookProgress = BookProgress();

@@ -635,6 +635,18 @@ class DogreaderAudioHandler extends BaseAudioHandler
     });
   }
 
+  Future<void> unloadBook(String bookId) async {
+    if (_recording?.bookId != bookId) return;
+    recordDiagnostic(MediaDiagnosticEvent.chapterUnloaded);
+    final revision = ++_sourceRevision;
+    await stop();
+    await _serial(() async {
+      if (revision != _sourceRevision) return;
+      _recording = null;
+      mediaItem.add(null);
+    });
+  }
+
   @override
   Future<void> play({String origin = 'external'}) {
     final id = _logCommand('play', origin: origin);

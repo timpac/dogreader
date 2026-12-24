@@ -201,10 +201,12 @@ class LibraryScreen extends StatefulWidget {
     this.appearance,
     this.progressStore,
     this.articleLibrary,
+    this.documentsDirectory,
   });
 
   final BookProgress? progressStore;
   final ArticleLibrary? articleLibrary;
+  final Future<Directory> Function()? documentsDirectory;
 
   final ThemePreferences? appearance;
 
@@ -222,6 +224,8 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
   bool importing = false;
   final List<ImportedBook> books = [];
   BookProgress get progress => widget.progressStore ?? bookProgress;
+  Future<Directory> documentsDir() =>
+      (widget.documentsDirectory ?? getApplicationDocumentsDirectory)();
 
   void sortBooks() {
     books.sort((a, b) {
@@ -409,10 +413,10 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
     narrationDelivery.start();
     articles =
         widget.articleLibrary ??
-        ArticleLibrary(getApplicationDocumentsDirectory());
+        ArticleLibrary(documentsDir());
     articles.addListener(_articlesChanged);
     articles.load().catchError((Object _) {});
-    rss = RssLibraryController(getApplicationDocumentsDirectory());
+    rss = RssLibraryController(documentsDir());
     rss.addListener(_articlesChanged);
     rss.load().catchError((Object _) {});
     loadLibrary();
@@ -690,7 +694,7 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
   }
 
   Future<Directory> bookDirectory() async {
-    final root = await getApplicationDocumentsDirectory();
+    final root = await documentsDir();
     final directory = Directory('${root.path}/epubs');
     await directory.create(recursive: true);
     return directory;
@@ -796,6 +800,7 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       final directory = await bookDirectory();
       final id = DateTime.now().microsecondsSinceEpoch.toString();
       await File('${directory.path}/$id.epub').writeAsBytes(bytes);
+      narrationDelivery.registerBookChapters(id, epub.chapters);
       final imported = ImportedBook(
         epub.title.isEmpty ? file.name : epub.title,
         epub.author.isEmpty ? 'Unknown author' : epub.author,
@@ -817,6 +822,73 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
       ).showSnackBar(SnackBar(content: Text('Could not import EPUB: $error')));
     } finally {
       if (mounted) setState(() => importing = false);
+    }
+  }
+
+  Future<void> removeBook(ImportedBook book) async {
+    final isRssArticle = rss.articleById(book.id) != null;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(isRssArticle ? 'Remove from Books?' : 'Remove book?'),
+        content: Text(
+          isRssArticle
+              ? 'Remove "${book.title}" from your Books library? It will remain in RSS Feeds.'
+              : 'Remove "${book.title}" from your library? '
+                  'This deletes the EPUB, saved reading progress, and any downloaded narration audio for this book from this device.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(dialogContext).colorScheme.error,
+            ),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      if (isRssArticle) {
+        await rss.setSavedToLibrary(book.id, false);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Removed ${book.title} from Books')),
+        );
+        return;
+      }
+
+      final root = await documentsDir();
+      await deleteBookFiles(
+        root: root,
+        bookId: book.id,
+        unloadAudio: () async {
+          try {
+            await audioHandler.unloadBook(book.id);
+          } catch (_) {}
+        },
+      );
+      await narrationDelivery.removeBook(book.id);
+      await progress.removeBook(book.id);
+      if (!mounted) return;
+      setState(() {
+        books.removeWhere((item) => item.id == book.id);
+        sortBooks();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Removed ${book.title}')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not remove ${book.title}: $error')),
+      );
     }
   }
 
@@ -1169,10 +1241,29 @@ class _LibraryScreenState extends State<LibraryScreen> with WidgetsBindingObserv
                 '${book.author}\n${book.chapters.length} sections',
               ),
               isThreeLine: true,
-              trailing: IconButton(
-                tooltip: 'Chapters and narration',
-                icon: Icon(Icons.list_rounded, color: Theme.of(context).colorScheme.primary),
-                onPressed: () => openChapters(book),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Chapters and narration',
+                    icon: Icon(Icons.list_rounded, color: Theme.of(context).colorScheme.primary),
+                    onPressed: () => openChapters(book),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: 'Book options',
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: 'remove',
+                        child: Text('Remove from library'),
+                      ),
+                    ],
+                    onSelected: (action) {
+                      if (action == 'remove') {
+                        removeBook(book);
+                      }
+                    },
+                  ),
+                ],
               ),
               onTap: () => openBook(book),
             ),

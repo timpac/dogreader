@@ -178,3 +178,70 @@ Future<void> deleteNarrationFile({
   jobs.remove(index);
   selected.remove(index);
 }
+
+/// Removes an imported EPUB file and any downloaded chapter audio/staging files
+/// associated with [bookId] under [root].
+Future<void> deleteBookFiles({
+  required Directory root,
+  required String bookId,
+  Future<void> Function()? unloadAudio,
+}) async {
+  if (bookId.isEmpty ||
+      bookId.contains('/') ||
+      bookId.contains('\\') ||
+      bookId.contains('..')) {
+    throw const FormatException('Invalid book ID');
+  }
+  await unloadAudio?.call();
+
+  // Collect any custom recording paths stored in narration_state.json before
+  // progress metadata is cleared.
+  final customPaths = <String>{};
+  final stateFile = File('${root.path}/narration_state.json');
+  if (await stateFile.exists()) {
+    try {
+      final decoded = jsonDecode(await stateFile.readAsString());
+      if (decoded is Map) {
+        final prefix = '$bookId:';
+        for (final entry in decoded.entries) {
+          if (entry.key is String &&
+              (entry.key as String).startsWith(prefix) &&
+              entry.value is Map) {
+            final path = (entry.value as Map)['path'];
+            if (path is String && path.isNotEmpty) customPaths.add(path);
+          }
+        }
+      }
+    } catch (_) {
+      // Do not block deleting the book if narration_state.json is unreadable.
+    }
+  }
+
+  final epubFile = File('${root.path}/epubs/$bookId.epub');
+  if (await epubFile.exists()) {
+    await epubFile.delete();
+  }
+
+  final narrationDir = Directory('${root.path}/narration');
+  if (await narrationDir.exists()) {
+    final filePrefix = '${bookId}_';
+    await for (final entity in narrationDir.list()) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.isNotEmpty
+          ? entity.uri.pathSegments.last
+          : entity.path.split(Platform.pathSeparator).last;
+      if (name.startsWith(filePrefix)) {
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
+  for (final path in customPaths) {
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+}

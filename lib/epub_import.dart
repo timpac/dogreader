@@ -146,6 +146,24 @@ bool _isHtmlManifestItem(EpubManifestItem item) {
       normalized.endsWith('.htm');
 }
 
+String? _inferMediaType(String href) {
+  final imageType = _inferImageMediaType(href);
+  if (imageType != null) return imageType;
+  final normalized = normalizeEpubPath(href);
+  if (normalized.endsWith('.xhtml')) return 'application/xhtml+xml';
+  if (normalized.endsWith('.html') || normalized.endsWith('.htm')) {
+    return 'text/html';
+  }
+  if (normalized.endsWith('.css')) return 'text/css';
+  if (normalized.endsWith('.ncx')) return 'application/x-dtbncx+xml';
+  if (normalized.endsWith('.ttf')) return 'font/truetype';
+  if (normalized.endsWith('.otf')) return 'font/opentype';
+  if (normalized.endsWith('.woff')) return 'font/woff';
+  if (normalized.endsWith('.woff2')) return 'font/woff2';
+  if (normalized.endsWith('.xml')) return 'application/xml';
+  return 'application/octet-stream';
+}
+
 String? _inferImageMediaType(String href) {
   final normalized = normalizeEpubPath(href);
   if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) {
@@ -217,106 +235,626 @@ Future<Map<String, String>> _readStyleSheets(
   return styleSheets;
 }
 
+class _RawSpineRef {
+  final String idRef;
+  final bool isLinear;
+
+  const _RawSpineRef({required this.idRef, required this.isLinear});
+}
+
+class _ResolvedSpineChapter {
+  final int spineIndex;
+  final String idRef;
+  final String href;
+  final String decodedHref;
+  final String normalizedPath;
+  final ReaderChapter parsed;
+
+  const _ResolvedSpineChapter({
+    required this.spineIndex,
+    required this.idRef,
+    required this.href,
+    required this.decodedHref,
+    required this.normalizedPath,
+    required this.parsed,
+  });
+
+  ReaderChapter withTitle(String title) => ReaderChapter(
+        title,
+        parsed.text,
+        parsed.ranges,
+        narrationSeparators: parsed.narrationSeparators,
+      );
+}
+
+class _ResolvedTocEntry {
+  final String title;
+  final _ResolvedSpineChapter? spineChapter;
+  final ReaderChapter? standaloneChapter;
+  final String normalizedPath;
+
+  const _ResolvedTocEntry({
+    required this.title,
+    required this.normalizedPath,
+    this.spineChapter,
+    this.standaloneChapter,
+  });
+}
+
+String _stripFragmentAndDecode(String raw) {
+  final base = raw.split('#').first.split('?').first.trim();
+  try {
+    return Uri.decodeFull(base);
+  } catch (_) {
+    return base;
+  }
+}
+
+String? _readOpfXmlFromBookRef(EpubBookRef bookRef) {
+  final archive = bookRef.EpubArchive();
+  if (archive == null) return null;
+
+  String? opfPath;
+  for (final file in archive.files) {
+    if (normalizeEpubPath(file.name) == 'meta-inf/container.xml') {
+      final dynamic content = file.content;
+      if (content is List<int> && content.isNotEmpty) {
+        final xml = utf8.decode(content, allowMalformed: true);
+        final match = RegExp(
+          r'''<rootfile\b[^>]*\bfull-path\s*=\s*["']([^"']+)["']''',
+          caseSensitive: false,
+        ).firstMatch(xml);
+        opfPath = match?.group(1);
+      }
+      break;
+    }
+  }
+
+  if (opfPath != null && opfPath.trim().isNotEmpty) {
+    final normalizedOpf = normalizeEpubPath(opfPath);
+    for (final file in archive.files) {
+      if (normalizeEpubPath(file.name) == normalizedOpf) {
+        final dynamic content = file.content;
+        if (content is List<int> && content.isNotEmpty) {
+          return utf8.decode(content, allowMalformed: true);
+        }
+      }
+    }
+  }
+
+  for (final file in archive.files) {
+    if (normalizeEpubPath(file.name).endsWith('.opf')) {
+      final dynamic content = file.content;
+      if (content is List<int> && content.isNotEmpty) {
+        return utf8.decode(content, allowMalformed: true);
+      }
+    }
+  }
+  return null;
+}
+
+/// Reads spine `<itemref>` entries directly from the OPF XML when available.
+///
+/// Note: epubx 4.0.0's `PackageReader.readSpine` has an inverted boolean check
+/// (`linearAttribute == null || linearAttribute.toLowerCase() == 'no'`), which
+/// sets `IsLinear = false` for explicit `linear="yes"` spine items. Parsing the
+/// OPF `<spine>` directly avoids dropping `linear="yes"` chapters.
+List<_RawSpineRef> _readSpineRefs(EpubBookRef bookRef) {
+  final opfXml = _readOpfXmlFromBookRef(bookRef);
+  if (opfXml != null) {
+    final withoutComments = opfXml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
+    final spineMatch = RegExp(
+      r'<(?:[A-Za-z0-9_.-]+:)?spine\b[^>]*>([\s\S]*?)</(?:[A-Za-z0-9_.-]+:)?spine>',
+      caseSensitive: false,
+    ).firstMatch(withoutComments);
+    if (spineMatch != null) {
+      final spineBody = spineMatch.group(1)!;
+      final itemRefPattern = RegExp(
+        r'<(?:[A-Za-z0-9_.-]+:)?itemref\b([^>]*)/?>',
+        caseSensitive: false,
+      );
+      final idRefPattern = RegExp(
+        r'''\bidref\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+        caseSensitive: false,
+      );
+      final linearPattern = RegExp(
+        r'''\blinear\s*=\s*(?:"([^"]*)"|'([^']*)')''',
+        caseSensitive: false,
+      );
+      final parsed = <_RawSpineRef>[];
+      for (final match in itemRefPattern.allMatches(spineBody)) {
+        final attrs = match.group(1) ?? '';
+        final idMatch = idRefPattern.firstMatch(attrs);
+        final idRef = (idMatch?.group(1) ?? idMatch?.group(2) ?? '').trim();
+        final linearMatch = linearPattern.firstMatch(attrs);
+        final linearValue =
+            (linearMatch?.group(1) ?? linearMatch?.group(2) ?? '')
+                .trim()
+                .toLowerCase();
+        parsed.add(
+          _RawSpineRef(
+            idRef: idRef,
+            isLinear: linearValue != 'no',
+          ),
+        );
+      }
+      if (parsed.isNotEmpty) return parsed;
+    }
+  }
+
+  // Fallback to epubx's spine list without trusting its inverted IsLinear flag.
+  final schemaSpine = bookRef.Schema?.Package?.Spine?.Items ?? const [];
+  return [
+    for (final item in schemaSpine)
+      _RawSpineRef(idRef: (item.IdRef ?? '').trim(), isLinear: true),
+  ];
+}
+
+Future<String?> _readHtmlTextByHref(
+  EpubBookRef bookRef,
+  String href, {
+  EpubImportWarningLogger? warn,
+}) async {
+  final decodedHref = _stripFragmentAndDecode(href);
+  final normalizedTarget = normalizeEpubPath(decodedHref);
+  if (normalizedTarget.isEmpty) return null;
+
+  dynamic findMatchingRef(Map<String, dynamic>? map) {
+    if (map == null || map.isEmpty) return null;
+    if (map.containsKey(href)) return map[href];
+    if (map.containsKey(decodedHref)) return map[decodedHref];
+    for (final entry in map.entries) {
+      if (normalizeEpubPath(entry.key) == normalizedTarget) {
+        return entry.value;
+      }
+    }
+    for (final entry in map.entries) {
+      if (_pathsMatchExactOrSuffix(
+        normalizeEpubPath(entry.key),
+        normalizedTarget,
+      )) {
+        return entry.value;
+      }
+    }
+    return null;
+  }
+
+  final ref = findMatchingRef(bookRef.Content?.Html) ??
+      findMatchingRef(bookRef.Content?.AllFiles);
+  if (ref != null) {
+    try {
+      final dynamic text = await ref.readContentAsText();
+      if (text is String && text.isNotEmpty) return text;
+    } catch (error) {
+      // Fall through to normalized archive lookup with tolerant UTF-8 decode.
+      warn?.call(
+        'Direct EPUB HTML read failed for "$href" ($error); retrying via archive lookup.',
+      );
+    }
+  }
+
+  final archiveBytes = _readArchiveBytesByPath(bookRef, decodedHref) ??
+      _readArchiveBytesByPath(bookRef, href);
+  if (archiveBytes != null && archiveBytes.isNotEmpty) {
+    return utf8.decode(archiveBytes, allowMalformed: true);
+  }
+  return null;
+}
+
+String? _findTocHref(EpubBookRef bookRef) {
+  final package = bookRef.Schema?.Package;
+  final manifest = package?.Manifest?.Items ?? const <EpubManifestItem>[];
+  final tocId = package?.Spine?.TableOfContents?.trim();
+  if (tocId != null && tocId.isNotEmpty) {
+    final item = findManifestItem(manifest, tocId);
+    if (item?.Href != null && item!.Href!.trim().isNotEmpty) {
+      return item.Href!.trim();
+    }
+  }
+  for (final item in manifest) {
+    final props = (item.Properties ?? '')
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((token) => token.isNotEmpty);
+    if (props.contains('nav') &&
+        item.Href != null &&
+        item.Href!.trim().isNotEmpty) {
+      return item.Href!.trim();
+    }
+  }
+  return null;
+}
+
+Future<List<_ResolvedSpineChapter>> _resolveSpineChapters(
+  EpubBookRef bookRef,
+  List<_RawSpineRef> spineRefs,
+  List<EpubManifestItem> manifest,
+  Map<String, String> styleSheets,
+  EpubImportWarningLogger warn, {
+  required bool includeNonLinear,
+}) async {
+  final resolved = <_ResolvedSpineChapter>[];
+
+  for (var spineIndex = 0; spineIndex < spineRefs.length; spineIndex++) {
+    final itemRef = spineRefs[spineIndex];
+    final idRef = itemRef.idRef;
+    if (!includeNonLinear && !itemRef.isLinear) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef"): marked linear="no".',
+      );
+      continue;
+    }
+    if (idRef.isEmpty) {
+      warn('Skipping spine item #$spineIndex: missing idref.');
+      continue;
+    }
+
+    final manifestItem = findManifestItem(manifest, idRef);
+    if (manifestItem == null) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef"): no matching manifest item.',
+      );
+      continue;
+    }
+
+    final href = (manifestItem.Href ?? '').trim();
+    if (href.isEmpty) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef"): manifest item has empty href.',
+      );
+      continue;
+    }
+
+    final decodedHref = _stripFragmentAndDecode(href);
+    final rawHtml = await _readHtmlTextByHref(bookRef, href, warn: warn);
+    if (rawHtml == null) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef", href="$href"): '
+        'content file not found or unreadable in archive.',
+      );
+      continue;
+    }
+    if (rawHtml.trim().isEmpty) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef", href="$href"): '
+        'HTML content is empty.',
+      );
+      continue;
+    }
+
+    final parsed = parseReaderChapter(
+      '',
+      rawHtml,
+      documentPath: decodedHref,
+      styleSheets: styleSheets,
+    );
+    if (parsed.text.trim().isEmpty) {
+      warn(
+        'Skipping spine item #$spineIndex (idref="$idRef", href="$href"): '
+        'contains no readable text.',
+      );
+      continue;
+    }
+
+    resolved.add(
+      _ResolvedSpineChapter(
+        spineIndex: spineIndex,
+        idRef: idRef,
+        href: href,
+        decodedHref: decodedHref,
+        normalizedPath: normalizeEpubPath(decodedHref),
+        parsed: parsed,
+      ),
+    );
+  }
+
+  return resolved;
+}
+
+_ResolvedSpineChapter? _matchSpineChapter(
+  List<_ResolvedSpineChapter> spineChapters,
+  List<String> candidatePaths,
+) {
+  for (final candidate in candidatePaths) {
+    final normalized = normalizeEpubPath(candidate);
+    if (normalized.isEmpty) continue;
+    for (final entry in spineChapters) {
+      if (entry.normalizedPath == normalized) return entry;
+    }
+  }
+  for (final candidate in candidatePaths) {
+    final normalized = normalizeEpubPath(candidate);
+    if (normalized.isEmpty) continue;
+    for (final entry in spineChapters) {
+      if (_pathsMatchExactOrSuffix(entry.normalizedPath, normalized)) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+Future<void> _collectNavigationEntries(
+  EpubBookRef bookRef,
+  List<EpubNavigationPoint> points,
+  List<_ResolvedSpineChapter> spineChapters,
+  String? tocHref,
+  Map<String, String> styleSheets,
+  List<_ResolvedTocEntry> output,
+  EpubImportWarningLogger warn,
+) async {
+  for (final point in points) {
+    final rawSrc = (point.Content?.Source ?? '').trim();
+    final labels = point.NavigationLabels;
+    final title =
+        (labels != null && labels.isNotEmpty ? (labels.first.Text ?? '') : '')
+            .trim();
+
+    if (rawSrc.isEmpty) {
+      warn('Skipping TOC entry "$title": missing content src.');
+    } else {
+      final decodedSrc = _stripFragmentAndDecode(rawSrc);
+      final candidates = <String>[decodedSrc];
+      if (tocHref != null && tocHref.isNotEmpty) {
+        final resolvedRelative = epubResourcePath(tocHref, decodedSrc);
+        if (resolvedRelative != null && resolvedRelative.isNotEmpty) {
+          candidates.add(resolvedRelative);
+        }
+      }
+
+      final spineMatch = _matchSpineChapter(spineChapters, candidates);
+      if (spineMatch != null) {
+        output.add(
+          _ResolvedTocEntry(
+            title: title,
+            normalizedPath: spineMatch.normalizedPath,
+            spineChapter: spineMatch,
+          ),
+        );
+      } else {
+        String? rawHtml;
+        var matchedPath = decodedSrc;
+        for (final candidate in candidates) {
+          rawHtml = await _readHtmlTextByHref(bookRef, candidate, warn: warn);
+          if (rawHtml != null && rawHtml.trim().isNotEmpty) {
+            matchedPath = candidate;
+            break;
+          }
+        }
+        if (rawHtml != null && rawHtml.trim().isNotEmpty) {
+          final parsed = parseReaderChapter(
+            title,
+            rawHtml,
+            documentPath: matchedPath,
+            styleSheets: styleSheets,
+          );
+          if (parsed.text.trim().isNotEmpty) {
+            output.add(
+              _ResolvedTocEntry(
+                title: title,
+                normalizedPath: normalizeEpubPath(matchedPath),
+                standaloneChapter: parsed,
+              ),
+            );
+          } else {
+            warn(
+              'Skipping TOC entry "$title" (src="$rawSrc"): target contains no readable text.',
+            );
+          }
+        } else {
+          warn(
+            'Skipping unresolved TOC entry "$title" (src="$rawSrc"): target file not found or unreadable.',
+          );
+        }
+      }
+    }
+
+    final children = point.ChildNavigationPoints;
+    if (children != null && children.isNotEmpty) {
+      await _collectNavigationEntries(
+        bookRef,
+        children,
+        spineChapters,
+        tocHref,
+        styleSheets,
+        output,
+        warn,
+      );
+    }
+  }
+}
+
 Future<List<ReaderChapter>> _loadBookChapters(
   EpubBookRef bookRef,
   Map<String, String> styleSheets,
   EpubImportWarningLogger warn,
 ) async {
-  final output = <ReaderChapter>[];
-
-  try {
-    final chapterRefs = await bookRef.getChapters();
-    await _collectChapterRefs(chapterRefs, output, styleSheets, warn);
-  } catch (error) {
-    warn('EPUB navigation chapter lookup failed ($error); falling back to spine.');
-  }
-  if (output.isNotEmpty) return output;
-
   final package = bookRef.Schema?.Package;
-  final spine = package?.Spine?.Items ?? const [];
   final manifest = package?.Manifest?.Items ?? const <EpubManifestItem>[];
-  final htmlFiles = bookRef.Content?.Html ?? const {};
+  final spineRefs = _readSpineRefs(bookRef);
 
-  for (final itemRef in spine) {
-    if (itemRef.IsLinear == false) continue;
-
-    final idRef = itemRef.IdRef;
-    if (idRef == null || idRef.trim().isEmpty) continue;
-
-    final manifestItem = findManifestItem(manifest, idRef);
-    final href = manifestItem?.Href;
-    if (href == null || href.trim().isEmpty) continue;
-
-    String decodedHref;
-    try {
-      decodedHref = Uri.decodeFull(href).split('#').first;
-    } catch (_) {
-      decodedHref = href.split('#').first;
-    }
-
-    final normalized = normalizeEpubPath(decodedHref);
-    final htmlRef = htmlFiles[href] ??
-        htmlFiles[decodedHref] ??
-        htmlFiles.entries
-            .where((entry) =>
-                _pathsMatchExactOrSuffix(normalizeEpubPath(entry.key), normalized))
-            .map((entry) => entry.value)
-            .firstOrNull;
-    if (htmlRef == null) continue;
-
-    String rawHtml;
-    try {
-      rawHtml = await htmlRef.readContentAsText();
-    } catch (error) {
-      warn('Skipping unreadable spine item "$href": $error');
-      continue;
-    }
-    if (rawHtml.isEmpty) continue;
-
-    final parsed = parseReaderChapter(
-      'Section ${output.length + 1}',
-      rawHtml,
-      documentPath: decodedHref,
-      styleSheets: styleSheets,
+  var spineChapters = await _resolveSpineChapters(
+    bookRef,
+    spineRefs,
+    manifest,
+    styleSheets,
+    warn,
+    includeNonLinear: false,
+  );
+  if (spineChapters.isEmpty && spineRefs.any((ref) => !ref.isLinear)) {
+    warn(
+      'No linear spine chapters were readable; retrying with linear="no" spine items included.',
     );
-    if (parsed.text.trim().isNotEmpty) {
-      output.add(parsed);
+    spineChapters = await _resolveSpineChapters(
+      bookRef,
+      spineRefs,
+      manifest,
+      styleSheets,
+      warn,
+      includeNonLinear: true,
+    );
+  }
+
+  final navPoints = bookRef.Schema?.Navigation?.NavMap?.Points ?? const [];
+  final tocEntries = <_ResolvedTocEntry>[];
+  if (navPoints.isNotEmpty) {
+    final tocHref = _findTocHref(bookRef);
+    try {
+      await _collectNavigationEntries(
+        bookRef,
+        navPoints,
+        spineChapters,
+        tocHref,
+        styleSheets,
+        tocEntries,
+        warn,
+      );
+    } catch (error) {
+      warn(
+        'EPUB navigation chapter lookup failed ($error); falling back to spine.',
+      );
+      tocEntries.clear();
     }
+  }
+
+  if (tocEntries.isEmpty) {
+    if (navPoints.isNotEmpty) {
+      warn(
+        'EPUB navigation chapter lookup produced no readable chapters; falling back to spine.',
+      );
+    }
+    return [
+      for (var i = 0; i < spineChapters.length; i++)
+        spineChapters[i].withTitle('Section ${i + 1}'),
+    ];
+  }
+
+  final output = <ReaderChapter>[];
+  final referencedSpineIndices = <int>{
+    for (final entry in tocEntries)
+      if (entry.spineChapter != null) entry.spineChapter!.spineIndex,
+  };
+  final emittedSpineIndices = <int>{};
+  final emittedStandalonePaths = <String>{};
+
+  void emitSpineEntry(_ResolvedSpineChapter entry, {String? title}) {
+    final resolvedTitle =
+        (title != null && title.isNotEmpty) ? title : 'Section ${output.length + 1}';
+    output.add(entry.withTitle(resolvedTitle));
+    emittedSpineIndices.add(entry.spineIndex);
+  }
+
+  if (referencedSpineIndices.isEmpty) {
+    for (final entry in tocEntries) {
+      final chapter = entry.standaloneChapter;
+      if (chapter == null) continue;
+      final resolvedTitle =
+          entry.title.isNotEmpty ? entry.title : 'Section ${output.length + 1}';
+      output.add(
+        ReaderChapter(
+          resolvedTitle,
+          chapter.text,
+          chapter.ranges,
+          narrationSeparators: chapter.narrationSeparators,
+        ),
+      );
+      emittedStandalonePaths.add(entry.normalizedPath);
+    }
+    for (final spineEntry in spineChapters) {
+      if (emittedStandalonePaths.contains(spineEntry.normalizedPath)) continue;
+      warn(
+        'Appending unreferenced spine item "${spineEntry.idRef}" '
+        '("${spineEntry.href}") not listed in TOC.',
+      );
+      emitSpineEntry(spineEntry);
+    }
+    return output;
+  }
+
+  var firstReferencedSpineIndex = referencedSpineIndices.first;
+  for (final idx in referencedSpineIndices) {
+    if (idx < firstReferencedSpineIndex) firstReferencedSpineIndex = idx;
+  }
+
+  // Keep short unreferenced front matter (e.g., title/copyright page before
+  // Chapter 1) out of index 0 so existing chapter indices stay stable, while
+  // still rescuing substantial leading book content if the TOC starts late.
+  final unreferencedBefore = [
+    for (final entry in spineChapters)
+      if (entry.spineIndex < firstReferencedSpineIndex &&
+          !referencedSpineIndices.contains(entry.spineIndex))
+        entry,
+  ];
+  if (unreferencedBefore.isNotEmpty) {
+    final leadingChars = unreferencedBefore.fold<int>(
+      0,
+      (sum, entry) => sum + entry.parsed.text.length,
+    );
+    final referencedChars = spineChapters
+        .where((entry) => referencedSpineIndices.contains(entry.spineIndex))
+        .fold<int>(0, (sum, entry) => sum + entry.parsed.text.length);
+    if (leadingChars >= 10000 || leadingChars > referencedChars) {
+      for (final entry in unreferencedBefore) {
+        warn(
+          'Including unreferenced leading spine item "${entry.idRef}" '
+          '("${entry.href}") before first TOC entry.',
+        );
+        emitSpineEntry(entry);
+      }
+    }
+  }
+
+  var nextSpineCursor = firstReferencedSpineIndex;
+  for (final tocEntry in tocEntries) {
+    final spineEntry = tocEntry.spineChapter;
+    if (spineEntry != null) {
+      for (final candidate in spineChapters) {
+        if (candidate.spineIndex < nextSpineCursor) continue;
+        if (candidate.spineIndex >= spineEntry.spineIndex) break;
+        if (referencedSpineIndices.contains(candidate.spineIndex) ||
+            emittedSpineIndices.contains(candidate.spineIndex)) {
+          continue;
+        }
+        warn(
+          'Including unreferenced spine item "${candidate.idRef}" '
+          '("${candidate.href}") between TOC entries.',
+        );
+        emitSpineEntry(candidate);
+      }
+      emitSpineEntry(spineEntry, title: tocEntry.title);
+      if (spineEntry.spineIndex + 1 > nextSpineCursor) {
+        nextSpineCursor = spineEntry.spineIndex + 1;
+      }
+    } else if (tocEntry.standaloneChapter != null) {
+      final chapter = tocEntry.standaloneChapter!;
+      final resolvedTitle = tocEntry.title.isNotEmpty
+          ? tocEntry.title
+          : 'Section ${output.length + 1}';
+      output.add(
+        ReaderChapter(
+          resolvedTitle,
+          chapter.text,
+          chapter.ranges,
+          narrationSeparators: chapter.narrationSeparators,
+        ),
+      );
+      emittedStandalonePaths.add(tocEntry.normalizedPath);
+    }
+  }
+
+  // Append any remaining readable spine items (e.g., part2.xhtml..part12.xhtml
+  // when the TOC only referenced part1.xhtml) in spine order.
+  for (final spineEntry in spineChapters) {
+    if (spineEntry.spineIndex < firstReferencedSpineIndex) continue;
+    if (emittedSpineIndices.contains(spineEntry.spineIndex)) continue;
+    warn(
+      'Appending unreferenced spine item "${spineEntry.idRef}" '
+      '("${spineEntry.href}") not listed in TOC.',
+    );
+    emitSpineEntry(spineEntry);
   }
 
   return output;
-}
-
-Future<void> _collectChapterRefs(
-  List<EpubChapterRef> source,
-  List<ReaderChapter> output,
-  Map<String, String> styleSheets,
-  EpubImportWarningLogger warn,
-) async {
-  for (final chapter in source) {
-    String rawHtml = '';
-    try {
-      rawHtml = await chapter.readHtmlContent();
-    } catch (error) {
-      warn(
-        'Skipping unreadable chapter "${chapter.ContentFileName ?? chapter.Title ?? ''}": $error',
-      );
-    }
-    if (rawHtml.isNotEmpty) {
-      final title = (chapter.Title ?? '').trim();
-      final parsed = parseReaderChapter(
-        title.isEmpty ? 'Section ${output.length + 1}' : title,
-        rawHtml,
-        documentPath: chapter.ContentFileName ?? '',
-        styleSheets: styleSheets,
-      );
-      if (parsed.text.isNotEmpty) output.add(parsed);
-    }
-    final subChapters = chapter.SubChapters;
-    if (subChapters != null && subChapters.isNotEmpty) {
-      await _collectChapterRefs(subChapters, output, styleSheets, warn);
-    }
-  }
 }
 
 Future<Uint8List?> _resolveCoverBytes(
@@ -671,14 +1209,14 @@ List<int>? _repairMissingImageManifestAttributes(
   }
 
   final itemPattern = RegExp(
-    r'(<(?:[A-Za-z0-9_.-]+:)?item\b)([^>]*?)(/?>)',
+    r'(<(?:[A-Za-z0-9_.-]+:)?item\b)([^>]*?)(?:/>|>\s*</(?:[A-Za-z0-9_.-]+:)?item>|>)',
     caseSensitive: false,
   );
   final repairedBody = manifestBody.replaceAllMapped(itemPattern, (match) {
     final fullTag = match.group(0)!;
     final tagPrefix = match.group(1)!;
     var attrs = match.group(2)!;
-    final tagSuffix = match.group(3)!;
+    final tagSuffix = fullTag.substring(tagPrefix.length + attrs.length);
 
     final idMatch = idAttrPattern.firstMatch(attrs);
     final idValue = (idMatch?.group(1) ?? idMatch?.group(2) ?? '').trim();
@@ -691,10 +1229,18 @@ List<int>? _repairMissingImageManifestAttributes(
     final propsValue =
         (propsMatch?.group(1) ?? propsMatch?.group(2) ?? '').trim().toLowerCase();
 
+    if (hrefValue.isEmpty) {
+      warn(
+        'Skipping invalid EPUB manifest item (id="${idValue.isEmpty ? '(missing)' : idValue}"): '
+        'missing href attribute.',
+      );
+      modified = true;
+      return '';
+    }
+
     final isImageOrCover = mediaValue.toLowerCase().startsWith('image/') ||
         _hasImageExtension(hrefValue) ||
         propsValue.split(RegExp(r'\s+')).contains('cover-image');
-    if (!isImageOrCover) return fullTag;
 
     var itemChanged = false;
     if (idValue.isEmpty) {
@@ -709,14 +1255,14 @@ List<int>? _repairMissingImageManifestAttributes(
         attrs = ' id="$syntheticId"$attrs';
       }
       warn(
-        'EPUB manifest image item "${hrefValue.isEmpty ? syntheticId : hrefValue}" '
+        'EPUB manifest ${isImageOrCover ? 'image ' : ''}item "$hrefValue" '
         'was missing an id; assigned fallback id "$syntheticId".',
       );
       itemChanged = true;
     }
 
     if (mediaValue.isEmpty) {
-      final inferred = _inferImageMediaType(hrefValue);
+      final inferred = _inferMediaType(hrefValue);
       if (inferred != null) {
         final currentMediaMatch = mediaTypeAttrPattern.firstMatch(attrs);
         if (currentMediaMatch != null) {
@@ -728,6 +1274,10 @@ List<int>? _repairMissingImageManifestAttributes(
         } else {
           attrs = '$attrs media-type="$inferred"';
         }
+        warn(
+          'EPUB manifest item "$hrefValue" (id="${idValue.isEmpty ? '(synthetic)' : idValue}") '
+          'was missing media-type; assigned "$inferred".',
+        );
         itemChanged = true;
       }
     }
