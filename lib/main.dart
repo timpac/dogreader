@@ -3489,6 +3489,12 @@ class ReadingScreen extends StatefulWidget {
   State<ReadingScreen> createState() => _ReadingScreenState();
 }
 
+class _PaginatedChapter {
+  final List<String> pages;
+  final List<int> starts;
+  const _PaginatedChapter(this.pages, this.starts);
+}
+
 class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserver {
   final _articleScroll = ScrollController();
   Object? _readingSession;
@@ -3503,6 +3509,12 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
   double previousFont = -1;
   int currentPage = 0;
   int _paginationGeneration = 0;
+  int _layoutGeneration = 0;
+  int _backgroundPaginationGeneration = 0;
+  double _cachedLayoutWidth = -1;
+  double _cachedLayoutHeight = -1;
+  double _cachedLayoutFont = -1;
+  final Map<int, _PaginatedChapter> _chapterPagesCache = {};
   bool _paginating = false;
 
   @override
@@ -3522,8 +3534,16 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     _saveReading(chapterIndex, currentOffset, activate: true);
   }
 
-  TextSpan styledPage(int start, int end) {
-    final chapter = widget.book.chapters[chapterIndex];
+  TextSpan styledPage(int start, int end) =>
+      styledPageFor(chapterIndex, start, end);
+
+  TextSpan styledPageFor(
+    int targetChapter,
+    int start,
+    int end, {
+    TextStyle? baseStyle,
+  }) {
+    final chapter = widget.book.chapters[targetChapter];
     final text = chapter.text;
     // Restrict style checks to ranges intersecting this page. Pagination
     // invokes this method many times; scanning the whole chapter for every
@@ -3557,16 +3577,102 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
       );
     }
     return TextSpan(
-      style: TextStyle(fontSize: fontSize, height: 1.55, color: Theme.of(context).colorScheme.onSurface),
+      style: baseStyle ??
+          TextStyle(
+            fontSize: fontSize,
+            height: 1.55,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
       children: children,
     );
+  }
+
+  double _estimatedCharsPerPage() {
+    var measuredChars = 0;
+    var measuredPages = 0;
+    for (final entry in _chapterPagesCache.entries) {
+      final textLen = widget.book.chapters[entry.key].text.length;
+      if (textLen > 0 && entry.value.pages.isNotEmpty) {
+        measuredChars += textLen;
+        measuredPages += entry.value.pages.length;
+      }
+    }
+    if (measuredPages > 0 && measuredChars > 0) {
+      return math.max(100.0, measuredChars / measuredPages);
+    }
+    final w = previousWidth > 0 ? previousWidth : 320.0;
+    final h = previousHeight > 0 ? previousHeight : 500.0;
+    return math.max(200.0, (w / (fontSize * 0.55)) * (h / (fontSize * 1.55)));
+  }
+
+  int _chapterPageCount(int index) {
+    final cached = _chapterPagesCache[index];
+    if (cached != null) return cached.pages.length;
+    if (index == chapterIndex && pages.isNotEmpty) return pages.length;
+    final len = widget.book.chapters[index].text.length;
+    if (len == 0) return 1;
+    return math.max(1, (len / _estimatedCharsPerPage()).ceil());
+  }
+
+  List<int> _bookChapterPageCounts() => [
+    for (var i = 0; i < widget.book.chapters.length; i++) _chapterPageCount(i),
+  ];
+
+  int _bookPageOffsetForChapter(int targetChapter, List<int> counts) {
+    var offset = 0;
+    for (var i = 0; i < targetChapter && i < counts.length; i++) {
+      offset += counts[i];
+    }
+    return offset;
+  }
+
+  int get totalBookPages {
+    final counts = _bookChapterPageCounts();
+    return math.max(1, counts.fold<int>(0, (sum, c) => sum + c));
+  }
+
+  int get currentBookPage {
+    final counts = _bookChapterPageCounts();
+    final chapterStart = _bookPageOffsetForChapter(chapterIndex, counts);
+    final total = math.max(1, counts.fold<int>(0, (sum, c) => sum + c));
+    return (chapterStart + currentPage).clamp(0, total - 1);
+  }
+
+  ({int chapter, int localPage}) _resolveBookPage(
+    int targetBookPage,
+    List<int> counts,
+  ) {
+    final total = math.max(1, counts.fold<int>(0, (sum, c) => sum + c));
+    var remaining = targetBookPage.clamp(0, total - 1);
+    for (var i = 0; i < counts.length; i++) {
+      final count = math.max(1, counts[i]);
+      if (remaining < count) {
+        return (chapter: i, localPage: remaining);
+      }
+      remaining -= count;
+    }
+    final lastChapter = math.max(0, counts.length - 1);
+    final lastCount = counts.isEmpty ? 1 : math.max(1, counts[lastChapter]);
+    return (chapter: lastChapter, localPage: lastCount - 1);
   }
 
   // Pagination is expensive for long EPUB chapters. Measure a small batch
   // of pages per event-loop turn instead of blocking the UI isolate until
   // the entire chapter has been laid out.
   void calculatePages(double width, double height) {
-    if (width == previousWidth &&
+    final layoutChanged = width != _cachedLayoutWidth ||
+        height != _cachedLayoutHeight ||
+        fontSize != _cachedLayoutFont;
+    if (layoutChanged) {
+      _cachedLayoutWidth = width;
+      _cachedLayoutHeight = height;
+      _cachedLayoutFont = fontSize;
+      _chapterPagesCache.clear();
+      ++_layoutGeneration;
+      ++_backgroundPaginationGeneration;
+    }
+    if (!layoutChanged &&
+        width == previousWidth &&
         height == previousHeight &&
         fontSize == previousFont &&
         (pages.isNotEmpty || _paginating)) {
@@ -3576,8 +3682,10 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     previousHeight = height;
     previousFont = fontSize;
     final generation = ++_paginationGeneration;
+    final layoutGen = _layoutGeneration;
     final targetChapter = chapterIndex;
     final targetFont = fontSize;
+    ++_backgroundPaginationGeneration;
     _paginating = true;
     pages = [];
     starts = [];
@@ -3585,21 +3693,35 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     // publish its result after yielding to the event loop.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || generation != _paginationGeneration) return;
-      _paginateChapter(width, height, targetChapter, targetFont, generation);
+      _paginateChapter(
+        width,
+        height,
+        targetChapter,
+        targetFont,
+        generation,
+        layoutGen,
+      );
     });
   }
 
-  Future<void> _paginateChapter(
+  Future<_PaginatedChapter?> _measureChapterPages(
+    int targetChapter,
     double width,
     double height,
-    int targetChapter,
-    double targetFont,
-    int generation,
-  ) async {
+    TextStyle baseStyle,
+    bool Function() isActive, {
+    int yieldEvery = 2,
+    Duration yieldDelay = const Duration(milliseconds: 1),
+  }) async {
     final text = widget.book.chapters[targetChapter].text;
     final painter = TextPainter(textDirection: TextDirection.ltr);
     bool fits(int start, int end) {
-      painter.text = styledPage(start, end);
+      painter.text = styledPageFor(
+        targetChapter,
+        start,
+        end,
+        baseStyle: baseStyle,
+      );
       painter.layout(maxWidth: width);
       return painter.height <= height;
     }
@@ -3609,12 +3731,7 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     int offset = 0;
     try {
       while (offset < text.length) {
-        if (!mounted ||
-            generation != _paginationGeneration ||
-            chapterIndex != targetChapter ||
-            fontSize != targetFont) {
-          return;
-        }
+        if (!isActive()) return null;
         // Cap the binary-search range near a plausible page length.
         // Expand only when necessary, avoiding repeated full-chapter
         // layout on every page.
@@ -3644,39 +3761,121 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
         nextPages.add(text.substring(offset, pageEnd));
         offset = pageEnd;
         // Let navigation, media controls, and frames run between batches.
-        if (nextPages.length % 2 == 0) {
-          await Future<void>.delayed(const Duration(milliseconds: 1));
+        if (nextPages.length % yieldEvery == 0) {
+          await Future<void>.delayed(yieldDelay);
         }
       }
       if (nextPages.isEmpty) {
         nextPages.add('');
         nextStarts.add(0);
       }
-      if (!mounted || generation != _paginationGeneration ||
-          chapterIndex != targetChapter || fontSize != targetFont) {
-          return;
-        }
-      final nextPage = math.max(
-        0,
-        nextStarts.lastIndexWhere((value) => value <= currentOffset),
-      );
-      final oldController = controller;
-      setState(() {
-        pages = nextPages;
-        starts = nextStarts;
-        currentPage = nextPage;
-        currentOffset = starts[currentPage];
-        controller = PageController(initialPage: currentPage, keepPage: false);
-        _paginating = false;
-      });
-      saveCurrent(activate: false);
-      if (oldController != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          oldController.dispose();
-        });
-      }
+      if (!isActive()) return null;
+      return _PaginatedChapter(nextPages, nextStarts);
     } finally {
       painter.dispose();
+    }
+  }
+
+  Future<void> _paginateChapter(
+    double width,
+    double height,
+    int targetChapter,
+    double targetFont,
+    int generation,
+    int layoutGen,
+  ) async {
+    final baseStyle = TextStyle(
+      fontSize: targetFont,
+      height: 1.55,
+      color: Theme.of(context).colorScheme.onSurface,
+    );
+    bool isActive() =>
+        mounted &&
+        generation == _paginationGeneration &&
+        chapterIndex == targetChapter &&
+        fontSize == targetFont;
+
+    final measured = _chapterPagesCache[targetChapter] ??
+        await _measureChapterPages(
+          targetChapter,
+          width,
+          height,
+          baseStyle,
+          isActive,
+        );
+    if (measured == null || !isActive()) return;
+    if (layoutGen == _layoutGeneration) {
+      _chapterPagesCache[targetChapter] = measured;
+    }
+
+    final nextPage = math.max(
+      0,
+      measured.starts.lastIndexWhere((value) => value <= currentOffset),
+    );
+    final oldController = controller;
+    setState(() {
+      pages = measured.pages;
+      starts = measured.starts;
+      currentPage = nextPage;
+      currentOffset = starts[currentPage];
+      controller = PageController(initialPage: currentPage, keepPage: false);
+      _paginating = false;
+    });
+    saveCurrent(activate: false);
+    if (oldController != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        oldController.dispose();
+      });
+    }
+
+    if (layoutGen == _layoutGeneration) {
+      unawaited(
+        _paginateRemainingChaptersInBackground(
+          width,
+          height,
+          baseStyle,
+          layoutGen,
+        ),
+      );
+    }
+  }
+
+  Future<void> _paginateRemainingChaptersInBackground(
+    double width,
+    double height,
+    TextStyle baseStyle,
+    int layoutGen,
+  ) async {
+    final chapterCount = widget.book.chapters.length;
+    if (chapterCount <= 1 || _chapterPagesCache.length >= chapterCount) return;
+
+    final bgGen = ++_backgroundPaginationGeneration;
+    bool isActive() =>
+        mounted &&
+        layoutGen == _layoutGeneration &&
+        bgGen == _backgroundPaginationGeneration;
+
+    // Measure chapters before the current chapter first so the displayed
+    // current book page settles immediately, then measure remaining chapters.
+    final order = <int>[
+      for (var i = 0; i < chapterIndex; i++) i,
+      for (var i = chapterIndex + 1; i < chapterCount; i++) i,
+    ];
+    for (final index in order) {
+      if (!isActive()) return;
+      if (_chapterPagesCache.containsKey(index)) continue;
+      final measured = await _measureChapterPages(
+        index,
+        width,
+        height,
+        baseStyle,
+        isActive,
+        yieldEvery: 4,
+        yieldDelay: const Duration(milliseconds: 2),
+      );
+      if (measured == null || !isActive()) return;
+      _chapterPagesCache[index] = measured;
+      if (mounted) setState(() {});
     }
   }
 
@@ -3691,53 +3890,129 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     if (mounted) setState(() {});
   }
 
+  void jumpToBookPage(int targetBookPage, {List<int>? countsSnapshot}) {
+    if (_paginating || pages.isEmpty) return;
+    final counts = countsSnapshot ?? _bookChapterPageCounts();
+    final location = _resolveBookPage(targetBookPage, counts);
+    if (location.chapter == chapterIndex) {
+      jumpToPage(location.localPage);
+      return;
+    }
+
+    final cached = _chapterPagesCache[location.chapter];
+    if (cached != null && cached.pages.isNotEmpty) {
+      final clampedLocal = location.localPage.clamp(0, cached.pages.length - 1);
+      final oldController = controller;
+      ++_paginationGeneration;
+      setState(() {
+        chapterIndex = location.chapter;
+        pages = cached.pages;
+        starts = cached.starts;
+        currentPage = clampedLocal;
+        currentOffset = starts[currentPage];
+        controller = PageController(initialPage: currentPage, keepPage: false);
+        _paginating = false;
+      });
+      saveCurrent();
+      if (oldController != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          oldController.dispose();
+        });
+      }
+      return;
+    }
+
+    final chapterCount = counts[location.chapter];
+    final textLength = widget.book.chapters[location.chapter].text.length;
+    final estimatedOffset = chapterCount <= 1
+        ? 0
+        : ((location.localPage / chapterCount) * textLength)
+            .round()
+            .clamp(0, textLength);
+    changeChapter(
+      location.chapter,
+      targetOffset: estimatedOffset,
+      markPreviousComplete: false,
+    );
+  }
+
   Future<void> showPageJump() async {
     if (_paginating || pages.isEmpty) return;
+    final counts = _bookChapterPageCounts();
+    final totalPages = math.max(1, counts.fold<int>(0, (sum, c) => sum + c));
+    final originalChapter = chapterIndex;
     final originalPage = currentPage;
-    var previewPage = currentPage.toDouble();
+    final originalBookPage =
+        (_bookPageOffsetForChapter(chapterIndex, counts) + currentPage)
+            .clamp(0, totalPages - 1);
+    var previewPage = originalBookPage.toDouble();
     final selected = await showModalBottomSheet<int>(
       context: context,
       isScrollControlled: true,
       builder: (sheetContext) => StatefulBuilder(
-        builder: (sheetContext, updatePreview) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text('Jump to page',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 12),
-                Text('Page ${previewPage.round() + 1} of ${pages.length}'),
-                Slider(
-                  value: previewPage.clamp(0.0, (pages.length - 1).toDouble()),
-                  min: 0,
-                  max: math.max(1, pages.length - 1).toDouble(),
-                  onChanged: (value) => updatePreview(() {
-                    previewPage = value.clamp(0.0, (pages.length - 1).toDouble());
-                  }),
-                ),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(sheetContext),
-                      child: const Text('Cancel'),
-                    ),
-                    FilledButton(
-                      onPressed: () => Navigator.pop(sheetContext, previewPage.round()),
-                      child: const Text('Go to page'),
+        builder: (sheetContext, updatePreview) {
+          final previewIndex = previewPage.round().clamp(0, totalPages - 1);
+          final previewLoc = _resolveBookPage(previewIndex, counts);
+          final previewTitle = widget.book.chapters[previewLoc.chapter].title;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Jump to page',
+                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 12),
+                  Text('Page ${previewIndex + 1} of $totalPages'),
+                  if (widget.book.chapters.length > 1 && previewTitle.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      previewTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ],
-                ),
-              ],
+                  Slider(
+                    value: previewPage.clamp(0.0, math.max(0, totalPages - 1).toDouble()),
+                    min: 0,
+                    max: math.max(1, totalPages - 1).toDouble(),
+                    onChanged: totalPages <= 1
+                        ? null
+                        : (value) => updatePreview(() {
+                            previewPage = value.clamp(0.0, (totalPages - 1).toDouble());
+                          }),
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(sheetContext),
+                        child: const Text('Cancel'),
+                      ),
+                      FilledButton(
+                        onPressed: () => Navigator.pop(sheetContext, previewIndex),
+                        child: const Text('Go to page'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
-    if (!mounted || selected == null || currentPage != originalPage) return;
-    jumpToPage(selected);
+    if (!mounted ||
+        selected == null ||
+        chapterIndex != originalChapter ||
+        currentPage != originalPage) {
+      return;
+    }
+    jumpToBookPage(selected, countsSnapshot: counts);
   }
 
   void _saveReading(int chapter, int offset, {required bool activate}) {
@@ -3762,15 +4037,21 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
     saveCurrent(activate: false);
   }
 
-  void changeChapter(int next) {
+  void changeChapter(
+    int next, {
+    int targetOffset = 0,
+    bool markPreviousComplete = true,
+  }) {
     if (next < 0 || next >= widget.book.chapters.length) return;
     unawaited(narrationDelivery.reconcile());
-    if (next > chapterIndex) {
+    if (markPreviousComplete && next > chapterIndex) {
       _saveReading(chapterIndex, widget.book.chapters[chapterIndex].text.length, activate: false);
     }
+    final clampedOffset =
+        targetOffset.clamp(0, widget.book.chapters[next].text.length);
     setState(() {
       chapterIndex = next;
-      currentOffset = 0;
+      currentOffset = clampedOffset;
       ++_paginationGeneration;
       _paginating = false;
       pages = [];
@@ -3795,13 +4076,19 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
         changeChapter(chapterIndex + 1);
       }
     } else if (target < 0 && chapterIndex > 0) {
-      changeChapter(chapterIndex - 1);
+      changeChapter(
+        chapterIndex - 1,
+        targetOffset: widget.book.chapters[chapterIndex - 1].text.length,
+        markPreviousComplete: false,
+      );
     }
   }
 
   @override
   void dispose() {
     ++_paginationGeneration;
+    ++_layoutGeneration;
+    ++_backgroundPaginationGeneration;
     WidgetsBinding.instance.removeObserver(this);
     // Do not use ModalRoute.of(context) during disposal.
     _saveReading(chapterIndex, currentOffset, activate: false);
@@ -3949,7 +4236,9 @@ class _ReadingScreenState extends State<ReadingScreen> with WidgetsBindingObserv
                             onTap: widget.continuous ? null : showPageJump,
                             child: Center(
                               child: Text(
-                                widget.continuous ? 'Article' : '${currentPage + 1} / ${pages.length}  •  Tap to jump',
+                                widget.continuous
+                                    ? 'Article'
+                                    : '${currentBookPage + 1} / $totalBookPages  •  Tap to jump',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(

@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   apk:
-    if: (github.ref == 'refs/heads/dogreader-oct22-update' || github.ref == 'refs/heads/fix/156-progress-persistence' || github.ref == 'refs/heads/fix/160-epub-narration' || github.ref == 'refs/heads/build/161-chapter-narration' || github.ref == 'refs/heads/build/162-narration-queue-reliability' || github.ref == 'refs/heads/build/163-chapter-panel-refinement' || github.ref == 'refs/heads/build/163-tts-cost-tracker' || github.ref == 'refs/heads/build/164-light-mode-cost-tracker' || github.ref == 'refs/heads/build/165-rss-offline-kokoro' || github.ref == 'refs/heads/build/166-ai-article-summaries' || github.ref == 'refs/heads/build/167-kokoro-decoder-fix' || github.ref == 'refs/heads/build/168-article-import' || github.ref == 'refs/heads/build/170-azure-neural' || github.ref == 'refs/heads/build/175-home-screen-widget' || github.ref == 'refs/heads/build/177-epub-import-fix' || github.ref == 'refs/heads/build/178-epub-spine-and-book-removal') && github.actor == github.repository_owner
+    if: (github.ref == 'refs/heads/dogreader-oct22-update' || github.ref == 'refs/heads/fix/156-progress-persistence' || github.ref == 'refs/heads/fix/160-epub-narration' || github.ref == 'refs/heads/build/161-chapter-narration' || github.ref == 'refs/heads/build/162-narration-queue-reliability' || github.ref == 'refs/heads/build/163-chapter-panel-refinement' || github.ref == 'refs/heads/build/163-tts-cost-tracker' || github.ref == 'refs/heads/build/164-light-mode-cost-tracker' || github.ref == 'refs/heads/build/165-rss-offline-kokoro' || github.ref == 'refs/heads/build/166-ai-article-summaries' || github.ref == 'refs/heads/build/167-kokoro-decoder-fix' || github.ref == 'refs/heads/build/168-article-import' || github.ref == 'refs/heads/build/170-azure-neural' || github.ref == 'refs/heads/build/175-home-screen-widget' || github.ref == 'refs/heads/build/177-epub-import-fix' || github.ref == 'refs/heads/build/178-epub-spine-and-book-removal' || github.ref == 'refs/heads/build/179-whole-book-pagination') && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -56,6 +56,7 @@ jobs:
               'refs/heads/build/175-home-screen-widget',
               'refs/heads/build/177-epub-import-fix',
               'refs/heads/build/178-epub-spine-and-book-removal',
+              'refs/heads/build/179-whole-book-pagination',
               'refs/heads/build/168-article-import'
             ]);
             if (metadata.default_branch !== 'dogreader-oct22-update' || !allowedRefs.has(context.ref)) throw new Error('Authorized branch mismatch');
@@ -76,6 +77,7 @@ jobs:
             if (context.ref === 'refs/heads/build/175-home-screen-widget' && number !== '175') throw new Error('This branch is authorized for build 175 only');
             if (context.ref === 'refs/heads/build/177-epub-import-fix' && number !== '177') throw new Error('This branch is authorized for build 177 only');
             if (context.ref === 'refs/heads/build/178-epub-spine-and-book-removal' && number !== '178') throw new Error('This branch is authorized for build 178 only');
+            if (context.ref === 'refs/heads/build/179-whole-book-pagination' && number !== '179') throw new Error('This branch is authorized for build 179 only');
             if (!/^[1-9][0-9]*$/.test(number) || Number(number) <= 135 || Number(number) > 2100000000) throw new Error('Invalid new Android versionCode');
             const releases = await github.paginate(github.rest.repos.listReleases, {owner, repo, per_page: 100});
             const tags = await github.paginate(github.rest.repos.listTags, {owner, repo, per_page: 100});
@@ -102,7 +104,10 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
           git merge-base --is-ancestor cdf4227dc6a966b20e24f61179ac953b22689024 HEAD
-          if [ "$GITHUB_REF" = refs/heads/build/178-epub-spine-and-book-removal ]; then
+          if [ "$GITHUB_REF" = refs/heads/build/179-whole-book-pagination ]; then
+            git merge-base --is-ancestor d44d834939a8574f1b5b4b9e40086436b8ff84fd HEAD
+            git merge-base --is-ancestor HEAD origin/build/179-whole-book-pagination
+          elif [ "$GITHUB_REF" = refs/heads/build/178-epub-spine-and-book-removal ]; then
             git merge-base --is-ancestor a7e9d6dd24aa93293cd4000a93d72cbf5aca107b HEAD
             git merge-base --is-ancestor HEAD origin/build/178-epub-spine-and-book-removal
           elif [ "$GITHUB_REF" = refs/heads/build/177-epub-import-fix ]; then
@@ -225,6 +230,7 @@ jobs:
             if (context.ref === 'refs/heads/build/175-home-screen-widget' && number !== '175') throw new Error('This branch is authorized for build 175 only');
             if (context.ref === 'refs/heads/build/177-epub-import-fix' && number !== '177') throw new Error('This branch is authorized for build 177 only');
             if (context.ref === 'refs/heads/build/178-epub-spine-and-book-removal' && number !== '178') throw new Error('This branch is authorized for build 178 only');
+            if (context.ref === 'refs/heads/build/179-whole-book-pagination' && number !== '179') throw new Error('This branch is authorized for build 179 only');
             const source = process.env.RELEASE_COMMIT;
             const tag = `v${number}`;
             const name = `Dogreader-${number}.apk`;
@@ -239,7 +245,9 @@ jobs:
             const apk = fs.readFileSync(`dist/${name}`);
             const sha256 = digest(apk);
             const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            const changelog = number === '178'
+            const changelog = number === '179'
+              ? 'Built on Build 178: shows the whole-book current and total page count in the reader footer instead of chapter-only page counts, upgrades "Tap to jump" to scrub and jump across every page and chapter of the entire book with live chapter title preview, caches per-chapter pagination for instant chapter switching, and lands on the previous chapter\'s last page when turning backward across a chapter boundary.\n\n'
+              : number === '178'
               ? 'Built on Build 177: fixes EPUB spine/TOC importing so multi-part EPUBs (such as 12-part books with partial TOCs or explicit linear="yes" spine items) import every chapter instead of stopping after part 1, preserves tolerant handling of missing/mismatched cover and image manifest entries with explicit skip logging, and adds a "Remove from library" menu option with confirmation and full local EPUB/audio/progress cleanup.\n\n'
               : number === '177'
               ? 'Built on Build 175 (preserving RSS Feeds & Writers, the dedicated Articles shelf, home screen mini player widget, Azure Neural voices, AI summaries, and Offline Kokoro) with tolerant EPUB importing: missing/mismatched manifest IDs for images or covers no longer abort imports, manifest lookups fall back to exact/suffix href matching, and unresolved cover references log a warning and import cleanly without a cover or with the fallback cover.\n\n'
