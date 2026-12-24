@@ -546,7 +546,7 @@ class TextSanitizer extends ChangeNotifier {
   List<RegexCleanupRule> rules = [];
   int _revision = 0;
   bool _isLoaded = false;
-  Future<void>? _loaded;
+  bool _dirty = false;
   Future<void> _pendingWrite = Future<void>.value();
 
   int get revision => _revision;
@@ -557,13 +557,18 @@ class TextSanitizer extends ChangeNotifier {
     return File('${root.path}/text_sanitizer.json');
   }
 
-  Future<void> load() => _loaded ??= _load();
+  Future<void> load() {
+    if (_isLoaded) return Future<void>.value();
+    return _load();
+  }
 
   Future<void> _load() async {
     try {
       final file = await _preferencesFile();
-      if (await file.exists()) {
-        final data = jsonDecode(await file.readAsString()) as Map;
+      if (_isLoaded || _dirty) return;
+      if (file.existsSync()) {
+        final data = jsonDecode(file.readAsStringSync()) as Map;
+        if (_isLoaded || _dirty) return;
         if (data['globalToggles'] is Map) {
           globalToggles = OcrSanitizerToggles.fromJson(
             Map<String, dynamic>.from(data['globalToggles'] as Map),
@@ -590,6 +595,7 @@ class TextSanitizer extends ChangeNotifier {
     } catch (_) {
       // Missing or corrupt cleanup config must never block reading or playback.
     }
+    if (_isLoaded) return;
     _isLoaded = true;
     _revision++;
     notifyListeners();
@@ -717,6 +723,8 @@ class TextSanitizer extends ChangeNotifier {
   }
 
   Future<void> _save() {
+    _dirty = true;
+    _isLoaded = true;
     _revision++;
     notifyListeners();
     final payload = jsonEncode({
